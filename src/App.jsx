@@ -1111,23 +1111,6 @@ function nearestVertexFrom(lat, lon, points) {
   return best;
 }
 
-/* Standard ray-casting point-in-polygon test, `vertices` as {lat, lon} (6 Nov, fairway-
-   containment round). Treats lon as x and lat as y — no geodesic correction, which is fine at the
-   sub-kilometre scale a single fairway polygon spans; this only needs to answer "is this bunker's
-   centroid inside this hole's own fairway shape," not measure a real distance. Used by
-   collectPolygons below to definitively settle which hole a bunker/hazard belongs to when a
-   fairway polygon is available, instead of relying solely on nearest-tee/green distance. */
-function pointInPolygon(lat, lon, vertices) {
-  let inside = false;
-  for (let i = 0, j = vertices.length - 1; i < vertices.length; j = i++) {
-    const xi = vertices[i].lon, yi = vertices[i].lat;
-    const xj = vertices[j].lon, yj = vertices[j].lat;
-    const intersect = (yi > lat) !== (yj > lat) && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi;
-    if (intersect) inside = !inside;
-  }
-  return inside;
-}
-
 /* Splits the raw Overpass response into (1) `golf=hole` ways — the existing per-hole
    par/distance/tee-green geometry — and (2) `golf=tee` points/areas — individual tee-box
    markers, some of which OpenStreetMap mappers colour-tag via `tee=<colour>` (e.g. `tee=red`;
@@ -1210,77 +1193,39 @@ function parseOSMHoleElements(data) {
     }
   }
 
-  // golf=bunker / golf=water_hazard / golf=lateral_water_hazard elements (3 Nov, bunker-distance
-  // round) — same polygon shape as a green, but unlike a green there can legitimately be several
-  // per hole (and a hole can have none), so these collect into an ARRAY per hole rather than a
-  // single polygon. Per the OSM wiki, these have no parent-relation grouping at all — course
-  // membership is purely implied by location — so this spatial match is the only option, same as
-  // tees/greens, and coverage is noticeably patchier than tees/greens even on well-mapped courses.
-  //
-  // `fairwaysByHole`, when given (6 Nov, fairway-containment round): a definitive, non-distance-
-  // based match, tried FIRST. User report that triggered this: a bunker positioned along the
-  // fairway/off the tee was being "ignored entirely" on its own hole. Root cause confirmed by
-  // thinking through the purely-spatial nearest-tee/green heuristic's own weak spot — on a course
-  // with holes running close and parallel (common near a shared clubhouse/practice-area corridor),
-  // a mid-fairway bunker can genuinely sit closer to a NEIGHBOURING hole's tee or green than to its
-  // own hole's, which silently reattributes it there instead of just mismeasuring it. A fairway
-  // polygon settles this unambiguously where nearest-point distance can't: a bunker whose centroid
-  // falls INSIDE a hole's own mapped fairway shape is that hole's bunker, full stop, regardless of
-  // which hole's tee/green happens to be a few metres closer. Only used when it has an answer —
-  // most holes still have no fairway mapped (coverage is noticeably sparser than bunkers/hazards
-  // even on well-mapped courses), so this falls back to the existing nearestHoleNumbers "both"-
-  // anchor distance match whenever no fairway polygon contains the point, exactly as before this
-  // round for any course without fairway data.
-  function collectPolygons(golfValue, fairwaysByHole) {
-    const byHole = new Map(); // hole number -> array of vertex arrays
+  // golf=bunker / golf=water_hazard / golf=lateral_water_hazard / golf=fairway elements. These
+  // used to be matched to a single "owning" hole (3 Nov bunker/hazard round, 5 Nov fairway round,
+  // then two 6 Nov rounds trying to make that matching more accurate — a shared-hole-pair margin,
+  // then fairway-polygon containment). The user explicitly asked to drop all of that (7 Nov):
+  // *"trying to gauge if bunkers are part of a hole... might be overthinking the whole thing...
+  // please ensure that you display all bunkers and hazards... and also ensure you display all
+  // fairways."* Per the OSM wiki these features carry no parent-relation linking them to a hole at
+  // all — course membership was always an inferred guess, never real data — so every hole now just
+  // gets the SAME course-wide list of every mapped bunker, hazard, and fairway, with no attempt to
+  // guess which hole "owns" which one. What keeps a hole's own view from turning into a jumble of
+  // every bunker on the course is that the view itself stays tightly zoomed to that hole's own
+  // tee/green (see HoleViewModal/HoleDiagramVector below, which deliberately do NOT expand their
+  // framing to fit bunker/hazard/fairway extents any more) — anything far from this hole's own
+  // corridor just falls outside the frame, the same way a real too-far-away landmark would.
+  function collectAllPolygons(golfValue) {
+    const result = [];
     for (const el of elements.filter((e) => (e.tags || {}).golf === golfValue)) {
       const geom = el.geometry && el.geometry.length ? el.geometry : (el.lat != null ? [{ lat: el.lat, lon: el.lon }] : []);
       if (geom.length < 1) continue;
-      const centroidLat = geom.reduce((s, p) => s + p.lat, 0) / geom.length;
-      const centroidLon = geom.reduce((s, p) => s + p.lon, 0) / geom.length;
-      let numbers = null;
-      if (fairwaysByHole && fairwaysByHole.size) {
-        const containing = [];
-        fairwaysByHole.forEach((polys, holeNumber) => {
-          if (polys.some((poly) => pointInPolygon(centroidLat, centroidLon, poly))) containing.push(holeNumber);
-        });
-        if (containing.length) numbers = containing;
-      }
-      // nearestHoleNumberS (plural, see that function) — a shared-green/shared-fairway hole pair
-      // can genuinely share the same bunker/hazard/fairway, so this attaches it to every close
-      // contender instead of forcing a single winner (6 Nov), same fallback used when no fairway
-      // polygon claimed this point above.
-      if (!numbers) numbers = nearestHoleNumbers(centroidLat, centroidLon, holes, "both");
-      if (!numbers.length) continue;
-      const vertices = geom.map((p) => ({ lat: p.lat, lon: p.lon }));
-      for (const number of numbers) {
-        if (!byHole.has(number)) byHole.set(number, []);
-        byHole.get(number).push(vertices);
-      }
+      result.push(geom.map((p) => ({ lat: p.lat, lon: p.lon })));
     }
-    return byHole;
+    return result;
   }
-  // golf=fairway (5 Nov, vector-diagram round) — same array-per-hole shape as bunkers: real
-  // courses occasionally map a dogleg's two bends as separate ways, so this isn't assumed to be
-  // a single polygon. Computed FIRST (6 Nov) so bunkers/hazards below can use it for a definitive
-  // containment match instead of only the "both"-anchor distance heuristic. Still matched to its
-  // own hole via that same distance heuristic (no fairway-of-fairways containment check — a
-  // fairway isn't contained by anything else), for the same reason as before: a fairway obviously
-  // isn't anchored to just the green. Coverage is sparser than bunkers/hazards in practice — most
-  // mappers who bother with bunkers/hazards still skip fairways — so a hole missing this is the
-  // common case, not a bug.
-  const fairwaysByHole = collectPolygons("fairway");
-  const bunkersByHole = collectPolygons("bunker", fairwaysByHole);
-  const waterByHole = collectPolygons("water_hazard", fairwaysByHole);
-  const lateralByHole = collectPolygons("lateral_water_hazard", fairwaysByHole);
+  const allBunkers = collectAllPolygons("bunker");
+  const allFairways = collectAllPolygons("fairway");
+  const allHazards = [
+    ...collectAllPolygons("water_hazard").map((vertices) => ({ kind: "water_hazard", vertices })),
+    ...collectAllPolygons("lateral_water_hazard").map((vertices) => ({ kind: "lateral_water_hazard", vertices })),
+  ];
   for (const h of holes) {
-    h.bunkers = bunkersByHole.get(h.number) || null;
-    const hazards = [
-      ...(waterByHole.get(h.number) || []).map((vertices) => ({ kind: "water_hazard", vertices })),
-      ...(lateralByHole.get(h.number) || []).map((vertices) => ({ kind: "lateral_water_hazard", vertices })),
-    ];
-    h.hazards = hazards.length ? hazards : null;
-    h.fairways = fairwaysByHole.get(h.number) || null;
+    h.bunkers = allBunkers.length ? allBunkers : null;
+    h.hazards = allHazards.length ? allHazards : null;
+    h.fairways = allFairways.length ? allFairways : null;
   }
 
   // golf=tee elements: a node has lat/lon directly; an area (way/multipolygon) is returned as
@@ -1379,44 +1324,6 @@ function nearestHoleNumber(lat, lon, holes, anchor = "tee") {
     }
   }
   return best;
-}
-
-/* Like nearestHoleNumber above, but can return MORE than one hole when there's a genuinely close
-   second contender, instead of always forcing a single winner. Added 6 Nov specifically for
-   collectPolygons (bunkers/hazards/fairways) below, after the user reported Hole 1 on a real
-   course only showing 1 of 3+ bunkers they'd mapped as "in play." Root-caused via the live OSM
-   data: Metropolitan Golf Course routes Hole 1 and Hole 10 as a shared-green, shared-fairway pair
-   (an "out and back" links-style corridor — their own golf=fairway way is literally described
-   "Hole 1 and Hole 10 Fairway" by the mapper), so the two holes' own green reference points sit
-   only ~55m apart. A bunker measured at 29.1m from Hole 1's green and 24.0m from Hole 10's green
-   — a 5m margin — is obviously the SAME shared-green bunker, genuinely in play for both holes, but
-   nearestHoleNumber's hard "closest wins" match assigned it to Hole 10 only, silently dropping it
-   from Hole 1's own bunker list (confirmed: this is exactly the bunker the user could see on
-   screen but the app wasn't counting). OSM has no parent-hole tagging for bunkers/hazards at all
-   (see collectPolygons), so this kind of near-tie is structurally unavoidable on a shared-corridor
-   course — the fix is to stop forcing a single winner when the margin is this small, not to try to
-   out-guess which one hole "really" owns it.
-   `marginMeters` (15m) was chosen empirically: comfortably past the real 5m shared-bunker case
-   above, while still excluding a genuinely different bunker found in the same investigation that
-   was 55.1m from Hole 1 but only 19.8m from Hole 10 (a 35m margin — clearly Hole 10's own, not
-   shared) — that one correctly stays Hole-10-only against this threshold. */
-function nearestHoleNumbers(lat, lon, holes, anchor = "tee", marginMeters = 15) {
-  const dists = [];
-  for (const h of holes) {
-    const candidates = anchor === "both"
-      ? [[h.teeLat, h.teeLon], [h.greenLat, h.greenLon]]
-      : [[anchor === "green" ? h.greenLat : h.teeLat, anchor === "green" ? h.greenLon : h.teeLon]];
-    let best = Infinity;
-    for (const [aLat, aLon] of candidates) {
-      if (aLat == null || aLon == null) continue;
-      const d = haversineMeters(lat, lon, aLat, aLon);
-      if (d < best) best = d;
-    }
-    if (best < Infinity) dists.push({ number: h.number, dist: best });
-  }
-  if (!dists.length) return [];
-  const bestDist = Math.min(...dists.map((d) => d.dist));
-  return dists.filter((d) => d.dist <= bestDist + marginMeters).map((d) => d.number);
 }
 
 /* "front" or "back" of the green from wherever a shot is being measured from right now — not a
@@ -1959,37 +1866,6 @@ function waterHazardCarryDistances(hazards, anchorLat, anchorLon) {
     .sort((a, b) => a.frontYards - b.frontYards);
 }
 
-/* 6 Nov — drops bunkers that sit implausibly far past this hole's own green, a cheap heuristic
-   for "is this actually in play for this hole" requested after the user spotted bunkers that
-   clearly belonged to a neighbouring hole showing up on theirs. Real-world golf=bunker matching
-   is purely spatial (nearestHoleNumber's "both" anchor — see parseOSMHoleElements/extract.mjs),
-   with no parent-relation grouping in OpenStreetMap at all, so a neighbouring hole's green-side
-   bunker can get attributed here if it happens to sit closer to THIS hole's green than to its
-   own. The fairway polygon would settle this properly, but OSM fairway coverage is sparse (see
-   the 5 Nov fairway-collection notes) and plenty of holes won't have one — so this doesn't wait
-   on that, it just catches the single most common/obvious failure shape: a bunker sitting well
-   behind this hole's own green along its own tee→green line. Measured from the green's own
-   back-edge reference point (hole.greenLat/greenLon — already the app's canonical "back of the
-   green" point, see parseOSMHoleElements), using each bunker's centroid, via the same local
-   tee-anchored projection the vector diagram uses (projectLocal) — reusing its rotated Y axis as
-   "distance along the hole, tee toward green" without needing the final screen-space flip. Not
-   applied to hazards: the user asked specifically about bunkers, and water/lateral hazards are
-   both rarer and more visually distinct, so the same mis-attribution risk matters less there. */
-function filterBunkersInPlay(bunkers, hole, bearingDegVal, maxMetresPastGreen = 20) {
-  // Always returns an array (never null/undefined), even when there's nothing to filter --
-  // every call site maps/forEaches the result directly without its own `|| []` guard, so a hole
-  // with no bunkers mapped at all (the common case -- most holes have none) must not crash render.
-  if (!bunkers?.length || hole.teeLat == null || hole.greenLat == null || bearingDegVal == null) return bunkers || [];
-  const alongAxis = (lat, lon) => -projectLocal(lat, lon, hole.teeLat, hole.teeLon, bearingDegVal).y;
-  const greenAlong = alongAxis(hole.greenLat, hole.greenLon);
-  return bunkers.filter((vertices) => {
-    if (!vertices?.length) return false;
-    const cLat = vertices.reduce((s, p) => s + p.lat, 0) / vertices.length;
-    const cLon = vertices.reduce((s, p) => s + p.lon, 0) / vertices.length;
-    return alongAxis(cLat, cLon) <= greenAlong + maxMetresPastGreen;
-  });
-}
-
 function MapClickCapture({ onPick, rotateDeg }) {
   /* useMapEvents registers its handler object once and does not appear to rebind it on every
      re-render (a stale-closure trap discovered while testing this, 16 Aug — clicks kept using
@@ -2064,12 +1940,11 @@ function DriveMapModal({ hole, label, shotLabel, fromLat, fromLon, initialPos, d
      distanceLabelIcon's own comment. */
   const labelCounterRotate = -cssRotateDeg;
   const mapUnit = distanceUnit === "m" ? "m" : "y";
-  // 6 Nov — same "is this actually in play for this hole" bunker filter HoleViewModal uses,
-  // anchored to the hole's own fixed tee→green line (not whatever this modal's own optional
-  // rotate-to-line toggle/anchor currently is — that's a display preference, this is about which
-  // bunkers are this hole's at all). See filterBunkersInPlay's own comment for why.
-  const bunkerAxisBearing = bearingDeg(hole.teeLat, hole.teeLon, hole.greenLat, hole.greenLon);
-  const inPlayBunkers = filterBunkersInPlay(hole.bunkers, hole, bunkerAxisBearing);
+  // 7 Nov — no more "is this actually in play for this hole" filtering (see parseOSMHoleElements'
+  // note on why that whole per-hole-attribution idea was dropped). Every mapped bunker on the
+  // course is shown; the map itself stays tightly zoomed near the shot anchor so anything far away
+  // just doesn't appear, the same way a real distant bunker wouldn't be in frame.
+  const inPlayBunkers = hole.bunkers || [];
 
   /* bunker/hazard carry distances (3 Nov; hazards added + moved on-map 5 Nov) — "front edge"
      (nearest polygon vertex, where the sand/water actually starts) and "back edge" (farthest
@@ -2438,7 +2313,14 @@ function HoleDiagramVector({ hole, bearing, distanceUnit, bunkerDistances, hazar
   const bunkerPolys = (hole.bunkers || []).map((vertices) => vertices.map((p) => proj(p.lat, p.lon)));
   const hazardPolys = (hole.hazards || []).map((hz) => hz.vertices.map((p) => proj(p.lat, p.lon)));
 
-  const allPts = [teeP, ...(greenPolyPts || (greenPointP ? [greenPointP] : [])), ...fairwayPolys.flat(), ...bunkerPolys.flat(), ...hazardPolys.flat()];
+  // 7 Nov — viewBox sizing comes from tee+green ONLY, not from fairway/bunker/hazard extents (see
+  // parseOSMHoleElements' note on why per-hole attribution was dropped). Every mapped bunker/
+  // hazard/fairway on the course is still drawn above/below via fairwayPolys/bunkerPolys/
+  // hazardPolys regardless of whether they fall inside this viewBox — the user explicitly asked to
+  // keep this view exactly as tight as it already was and accept that an unrelated shape might get
+  // cropped by the SVG's own viewBox clipping (or, near the edges, partially show), rather than
+  // having the frame expand to fit the whole course's scatter of features.
+  const allPts = [teeP, ...(greenPolyPts || (greenPointP ? [greenPointP] : []))];
   const xs = allPts.map((p) => p.x), ys = allPts.map((p) => p.y);
   const minX = Math.min(...xs), maxX = Math.max(...xs);
   const minY = Math.min(...ys), maxY = Math.max(...ys);
@@ -2546,27 +2428,26 @@ function HoleViewModal({ hole, fromLat, fromLon, distanceUnit, onClose }) {
      and still needed. */
   const distanceToGreen = anchorLat != null && greenCenterLat != null ? haversineYards(anchorLat, anchorLon, greenCenterLat, greenCenterLon) : null;
 
-  // 6 Nov — bunkers that sit implausibly far past this hole's own green (likely a neighbouring
-  // hole's bunker, mismatched via the purely-spatial OSM matching — see filterBunkersInPlay)
-  // are dropped before anything downstream sees them: before the bounds-fit below (so a
-  // wrongly-attributed distant bunker doesn't force the whole view to zoom out to fit it), and
-  // before both the satellite and diagram renderers and the carry-distance readout.
-  const filteredBunkers = filterBunkersInPlay(hole.bunkers, hole, bearing);
-  const holeForDisplay = { ...hole, bunkers: filteredBunkers };
+  // 7 Nov — no more per-hole "in play" filtering (see parseOSMHoleElements' note on why that
+  // whole bunker/hazard-to-hole attribution idea was dropped at the user's explicit request).
+  // Every mapped bunker/hazard/fairway on the course is shown, unfiltered, in both sub-views.
+  const holeForDisplay = hole;
 
-  /* bounds cover everything that's actually mapped for this hole — tee, green (polygon or
-     point), and every bunker/hazard vertex — so a bunker well off to the side of the direct
-     tee-green line is still guaranteed to be in frame, not just assumed to sit along that line. */
+  /* bounds cover ONLY the tee and green (polygon or point) — deliberately NOT bunker/hazard
+     vertices any more (7 Nov). With every course bunker/hazard now shown rather than just this
+     hole's own, including their vertices here would blow the view out to fit the whole course's
+     scatter of bunkers instead of staying tight on this hole; the user explicitly asked to keep
+     this fit exactly as tight as it already was and just accept that an unrelated bunker might
+     happen to fall in frame near the edges, rather than the view trying to reason about which
+     bunkers "belong" here at all. */
   const boundsPoints = [];
   if (hole.teeLat != null) boundsPoints.push([hole.teeLat, hole.teeLon]);
   if (hasGreenPolygon) hole.greenPolygon.forEach((p) => boundsPoints.push([p.lat, p.lon]));
   else if (hole.greenLat != null) boundsPoints.push([hole.greenLat, hole.greenLon]);
-  filteredBunkers.forEach((vertices) => vertices.forEach((p) => boundsPoints.push([p.lat, p.lon])));
-  (hole.hazards || []).forEach((hz) => hz.vertices.forEach((p) => boundsPoints.push([p.lat, p.lon])));
   const bounds = boundsPoints.length > 1 ? L.latLngBounds(boundsPoints) : null;
   const singlePoint = boundsPoints.length === 1 ? boundsPoints[0] : null;
 
-  const bunkerDistances = bunkerCarryDistances(filteredBunkers, anchorLat, anchorLon);
+  const bunkerDistances = bunkerCarryDistances(hole.bunkers, anchorLat, anchorLon);
   const hazardDistances = waterHazardCarryDistances(hole.hazards, anchorLat, anchorLon);
 
   if (!bounds && !singlePoint) {
@@ -2632,7 +2513,15 @@ function HoleViewModal({ hole, fromLat, fromLon, distanceUnit, onClose }) {
                 maxNativeZoom={19}
                 maxZoom={22}
               />
-              {filteredBunkers.map((vertices, i) => (
+              {/* 7 Nov — fairway outlines, shown alongside bunkers/hazards (no distance labels,
+                 per the user's own request — a fairway shape is for orientation, not carry
+                 distance). Drawn under the bunker/hazard polygons below (declared first in the
+                 same overlay pane, so later siblings paint on top) and at low opacity so it reads
+                 as a subtle ground-cover tint over the satellite imagery, not a solid block. */}
+              {(hole.fairways || []).map((vertices, i) => (
+                <Polygon key={`fairway-${i}`} positions={vertices.map((p) => [p.lat, p.lon])} pathOptions={{ color: "#7FA05E", weight: 1, fillColor: "#9DBE7E", fillOpacity: 0.2 }} />
+              ))}
+              {(hole.bunkers || []).map((vertices, i) => (
                 <Polygon key={`bunker-${i}`} positions={vertices.map((p) => [p.lat, p.lon])} pathOptions={{ color: C.brass, weight: 1, fillColor: C.brass, fillOpacity: 0.45 }} />
               ))}
               {(hole.hazards || []).map((hz, i) => (
