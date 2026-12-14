@@ -1854,16 +1854,39 @@ function hazardPolygonDistances(vertices, anchorLat, anchorLon) {
     backYards: haversineYards(anchorLat, anchorLon, back.lat, back.lon),
   };
 }
-/* hole.bunkers is an array of plain vertex arrays; hole.hazards is an array of {kind, vertices} —
-   these two small wrappers normalize both into the same {..., kind} shape for rendering. */
-function bunkerCarryDistances(bunkers, anchorLat, anchorLon) {
-  return (bunkers || []).map((vertices) => hazardPolygonDistances(vertices, anchorLat, anchorLon)).filter(Boolean).sort((a, b) => a.frontYards - b.frontYards);
+/* 14 Dec — the two "compute every bunker/hazard's distance at once, sorted nearest-first" wrapper
+   functions that used to live here (bunkerCarryDistances/waterHazardCarryDistances) were removed:
+   they only fed the always-on labels this round replaced with tap-to-reveal, and their sort-by-
+   distance reordering is exactly why they're unsuitable for "which specific tapped shape is
+   this" (see selectedHazardDistance below, which indexes hole.bunkers/hole.hazards directly
+   instead). hazardPolygonDistances itself is unchanged and still does the actual per-shape math. */
+
+/* 14 Dec — tap-to-reveal bunker/hazard distances, replacing the always-on labels (user's explicit
+   choice via the "Replace always-on labels" option: too many pill labels cluttered/overlapped on
+   courses with several bunkers near the green — see the user's screenshots showing garbled
+   overlapping numbers near the green and several circled bunkers with no label at all nearby).
+   `selected` is `{ type: "bunker" | "hazard", index }` or null — index is into hole.bunkers / hole.
+   hazards directly, NOT into the sorted bunkerCarryDistances/waterHazardCarryDistances arrays
+   (those are sorted by distance, so their own index order doesn't correspond to hole.bunkers'/
+   hole.hazards' index order — using them here would show the wrong shape's distance after a tap). */
+function selectedHazardDistance(selected, hole, anchorLat, anchorLon) {
+  if (!selected) return null;
+  if (selected.type === "bunker") {
+    const vertices = (hole.bunkers || [])[selected.index];
+    if (!vertices) return null;
+    const d = hazardPolygonDistances(vertices, anchorLat, anchorLon);
+    return d ? { ...d, kind: "bunker" } : null;
+  }
+  const hz = (hole.hazards || [])[selected.index];
+  if (!hz) return null;
+  const d = hazardPolygonDistances(hz.vertices, anchorLat, anchorLon);
+  return d ? { ...d, kind: hz.kind } : null;
 }
-function waterHazardCarryDistances(hazards, anchorLat, anchorLon) {
-  return (hazards || [])
-    .map((hz) => { const d = hazardPolygonDistances(hz.vertices, anchorLat, anchorLon); return d ? { ...d, kind: hz.kind } : null; })
-    .filter(Boolean)
-    .sort((a, b) => a.frontYards - b.frontYards);
+/* toggles a tap: tapping the already-selected shape again deselects it, tapping a different
+   shape (bunker or hazard) replaces the selection — only ever one shape's distance shown at once. */
+function toggleHazardSelection(prev, type, index) {
+  if (prev && prev.type === type && prev.index === index) return null;
+  return { type, index };
 }
 
 function MapClickCapture({ onPick, rotateDeg }) {
@@ -1911,6 +1934,9 @@ function DriveMapModal({ hole, label, shotLabel, fromLat, fromLon, initialPos, d
   /* "rotate to line" (16 Aug) — off by default, since it's brand new and untested against a real
      device's touch/drag feel; the map otherwise renders north-up exactly as before. */
   const [rotateToLine, setRotateToLine] = useState(false);
+  /* 14 Dec — tap-to-reveal selection (replaces the old always-on bunker/hazard labels; see
+     selectedHazardDistance/toggleHazardSelection above). null until the golfer taps a shape. */
+  const [selectedHazard, setSelectedHazard] = useState(null);
   const shotWord = shotLabel || "drive";
   /* "from" point to measure this shot's own distance from — the tee for the first shot on a
      hole, or wherever the previous shot was marked for anything after that (passed in by the
@@ -1946,15 +1972,16 @@ function DriveMapModal({ hole, label, shotLabel, fromLat, fromLon, initialPos, d
   // just doesn't appear, the same way a real distant bunker wouldn't be in frame.
   const inPlayBunkers = hole.bunkers || [];
 
-  /* bunker/hazard carry distances (3 Nov; hazards added + moved on-map 5 Nov) — "front edge"
-     (nearest polygon vertex, where the sand/water actually starts) and "back edge" (farthest
-     vertex, i.e. what you'd need to clear to be fully past it) measured from the SAME anchor
-     point as shotYards above (the tee, or wherever the previous shot landed) — this is "can I
-     clear it from here", not "how far is it from where I just landed", so it's deliberately not
-     tied to `pos`. Shown directly on the map as small labels at each polygon's own front/back
-     vertex (see distanceLabelIcon below) rather than a separate text list, per explicit request. */
-  const bunkerDistances = bunkerCarryDistances(inPlayBunkers, anchorLat, anchorLon);
-  const hazardDistances = waterHazardCarryDistances(hole.hazards, anchorLat, anchorLon);
+  /* bunker/hazard carry distance (3 Nov; hazards added + moved on-map 5 Nov; 14 Dec — switched
+     from always-on labels for every bunker/hazard to tap-to-reveal for just the selected one, per
+     the user's explicit request after too many overlapping labels on courses with several
+     bunkers near the green) — "front edge" (nearest polygon vertex, where the sand/water
+     actually starts) and "back edge" (farthest vertex, i.e. what you'd need to clear to be fully
+     past it) measured from the SAME anchor point as shotYards above (the tee, or wherever the
+     previous shot landed) — this is "can I clear it from here", not "how far is it from where I
+     just landed", so it's deliberately not tied to `pos`. */
+  const selectedDist = selectedHazardDistance(selectedHazard, { ...hole, bunkers: inPlayBunkers }, anchorLat, anchorLon);
+  const hasAnyHazards = inPlayBunkers.length > 0 || (hole.hazards || []).length > 0;
 
   return (
     <div style={{ position: "fixed", inset: 0, background: "rgba(20,20,16,0.55)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 14 }}>
@@ -1979,29 +2006,41 @@ function DriveMapModal({ hole, label, shotLabel, fromLat, fromLon, initialPos, d
               {/* bunkers/hazards (3 Nov) — bunkers use the existing C.brass accent (close enough
                  to sand at low opacity, and keeps this map on the app's own palette); hazards
                  use a literal steel-blue since the palette has no water-ish color defined — a
-                 one-off map overlay color, not a UI chrome color, so it doesn't need to be in C. */}
+                 one-off map overlay color, not a UI chrome color, so it doesn't need to be in C.
+                 14 Dec — each is now tappable: click toggles it as the selected hazard (see
+                 selectedHazard state above), and stopPropagation is required here specifically
+                 because MapClickCapture otherwise treats ANY map click as "drop the shot pin
+                 here" — without it, tapping a bunker would both select it AND move the pin. */}
               {inPlayBunkers.map((vertices, i) => (
-                <Polygon key={`bunker-${i}`} positions={vertices.map((p) => [p.lat, p.lon])} pathOptions={{ color: C.brass, weight: 1, fillColor: C.brass, fillOpacity: 0.45 }} />
+                <Polygon
+                  key={`bunker-${i}`}
+                  positions={vertices.map((p) => [p.lat, p.lon])}
+                  pathOptions={{
+                    color: C.brass, weight: selectedHazard?.type === "bunker" && selectedHazard.index === i ? 3 : 1,
+                    fillColor: C.brass, fillOpacity: 0.45,
+                  }}
+                  eventHandlers={{ click: (e) => { L.DomEvent.stopPropagation(e); setSelectedHazard((prev) => toggleHazardSelection(prev, "bunker", i)); } }}
+                />
               ))}
               {(hole.hazards || []).map((hz, i) => (
-                <Polygon key={`hazard-${i}`} positions={hz.vertices.map((p) => [p.lat, p.lon])} pathOptions={{ color: "#2f6f8f", weight: 1, fillColor: "#2f6f8f", fillOpacity: 0.4 }} />
+                <Polygon
+                  key={`hazard-${i}`}
+                  positions={hz.vertices.map((p) => [p.lat, p.lon])}
+                  pathOptions={{
+                    color: "#2f6f8f", weight: selectedHazard?.type === "hazard" && selectedHazard.index === i ? 3 : 1,
+                    fillColor: "#2f6f8f", fillOpacity: 0.4,
+                  }}
+                  eventHandlers={{ click: (e) => { L.DomEvent.stopPropagation(e); setSelectedHazard((prev) => toggleHazardSelection(prev, "hazard", i)); } }}
+                />
               ))}
-              {/* front/back carry-distance labels (5 Nov), on the map itself at each polygon's own
-                 nearest/farthest vertex from the anchor — bunkers in the same brass accent as
-                 their shading, hazards in the matching steel-blue, so a label's color alone also
-                 says which kind of hazard it belongs to at a glance. */}
-              {bunkerDistances.map((b, i) => (
-                <React.Fragment key={`bunker-d-${i}`}>
-                  <Marker position={[b.front.lat, b.front.lon]} icon={distanceLabelIcon(`${Math.round(displayDistance(b.frontYards, distanceUnit))}${mapUnit}`, labelCounterRotate)} />
-                  <Marker position={[b.back.lat, b.back.lon]} icon={distanceLabelIcon(`${Math.round(displayDistance(b.backYards, distanceUnit))}${mapUnit}`, labelCounterRotate)} />
+              {/* front/back carry-distance labels (5 Nov; 14 Dec — only for the tapped shape, not
+                 every bunker/hazard — see selectedDist above). */}
+              {selectedDist && (
+                <React.Fragment>
+                  <Marker position={[selectedDist.front.lat, selectedDist.front.lon]} icon={distanceLabelIcon(`${Math.round(displayDistance(selectedDist.frontYards, distanceUnit))}${mapUnit}`, labelCounterRotate)} />
+                  <Marker position={[selectedDist.back.lat, selectedDist.back.lon]} icon={distanceLabelIcon(`${Math.round(displayDistance(selectedDist.backYards, distanceUnit))}${mapUnit}`, labelCounterRotate)} />
                 </React.Fragment>
-              ))}
-              {hazardDistances.map((h, i) => (
-                <React.Fragment key={`hazard-d-${i}`}>
-                  <Marker position={[h.front.lat, h.front.lon]} icon={distanceLabelIcon(`${Math.round(displayDistance(h.frontYards, distanceUnit))}${mapUnit}`, labelCounterRotate)} />
-                  <Marker position={[h.back.lat, h.back.lon]} icon={distanceLabelIcon(`${Math.round(displayDistance(h.backYards, distanceUnit))}${mapUnit}`, labelCounterRotate)} />
-                </React.Fragment>
-              ))}
+              )}
               {anchorLat != null && <Marker position={[anchorLat, anchorLon]} icon={teeIcon} />}
               {aimGreen && <Marker position={[aimGreen.lat, aimGreen.lon]} icon={greenIcon} />}
               {pos && <Marker position={pos} icon={landingIcon} />}
@@ -2009,9 +2048,11 @@ function DriveMapModal({ hole, label, shotLabel, fromLat, fromLon, initialPos, d
             </MapContainer>
           </div>
         </div>
-        {(bunkerDistances.length > 0 || hazardDistances.length > 0) && (
+        {hasAnyHazards && (
           <div style={{ fontFamily: sans, fontSize: 11, color: C.turf, marginTop: 6 }}>
-            ⛳ Numbers on the map show front/back carry distance to each bunker/hazard from {fromLat != null ? "your previous shot" : "the tee"}.
+            {selectedDist
+              ? `⛳ Front/back carry distance to this ${selectedDist.kind === "bunker" ? "bunker" : "hazard"} from ${fromLat != null ? "your previous shot" : "the tee"} — tap it again to hide.`
+              : "⛳ Tap a bunker or hazard on the map to see its front/back carry distance."}
           </div>
         )}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginTop: 6, flexWrap: "wrap" }}>
@@ -2290,7 +2331,7 @@ function computeTightView(points, originLat, originLon, bearingDegVal, availW, a
    a real but rare edge case (same one HoleViewModal's own north-up fallback already handles for
    rotation). No Leaflet/tiles at all, so unlike the satellite view this renders identically with
    no network access — including in this project's own sandboxed test runs. */
-function HoleDiagramVector({ hole, bearing, distanceUnit, bunkerDistances, hazardDistances }) {
+function HoleDiagramVector({ hole, bearing, distanceUnit, anchorLat, anchorLon, selected, onSelect }) {
   const mapUnit = distanceUnit === "m" ? "m" : "y";
   if (hole.teeLat == null) {
     return (
@@ -2352,31 +2393,41 @@ function HoleDiagramVector({ hole, bearing, distanceUnit, bunkerDistances, hazar
       {fairwayPolys.map((pts, i) => (
         <polygon key={`fw-${i}`} points={toSvgPoints(pts)} fill="#9DBE7E" stroke="#7FA05E" strokeWidth={strokeW} />
       ))}
+      {/* 14 Dec — tappable bunkers/hazards, replacing the old always-on DistLabel-per-shape
+         rendering (see HoleViewModal's shared selectedHazard state). bunkerPolys/hazardPolys are
+         indexed directly against hole.bunkers/hole.hazards (no sorting, unlike the old
+         bunkerCarryDistances/waterHazardCarryDistances arrays), so `i` here is the same index
+         `onSelect` needs — no remapping required. A plain SVG onClick is enough here (no
+         stopPropagation needed, unlike DriveMapModal's Leaflet Polygons): this diagram has no
+         underlying click-to-place behavior to fight with. */}
       {bunkerPolys.map((pts, i) => (
-        <polygon key={`bk-${i}`} points={toSvgPoints(pts)} fill={C.brass} stroke={C.brass} strokeWidth={strokeW} fillOpacity={0.9} />
+        <polygon
+          key={`bk-${i}`} points={toSvgPoints(pts)} fill={C.brass} stroke={C.brass}
+          strokeWidth={selected?.type === "bunker" && selected.index === i ? strokeW * 2.5 : strokeW}
+          fillOpacity={0.9} style={{ cursor: "pointer" }}
+          onClick={() => onSelect((prev) => toggleHazardSelection(prev, "bunker", i))}
+        />
       ))}
       {hazardPolys.map((pts, i) => (
-        <polygon key={`hz-${i}`} points={toSvgPoints(pts)} fill="#2f6f8f" stroke="#2f6f8f" strokeWidth={strokeW} fillOpacity={0.85} />
+        <polygon
+          key={`hz-${i}`} points={toSvgPoints(pts)} fill="#2f6f8f" stroke="#2f6f8f"
+          strokeWidth={selected?.type === "hazard" && selected.index === i ? strokeW * 2.5 : strokeW}
+          fillOpacity={0.85} style={{ cursor: "pointer" }}
+          onClick={() => onSelect((prev) => toggleHazardSelection(prev, "hazard", i))}
+        />
       ))}
       {greenPolyPts && <polygon points={toSvgPoints(greenPolyPts)} fill={C.turf} stroke="#FBF9F2" strokeWidth={strokeW * 1.6} />}
-      {bunkerDistances.map((b, i) => {
-        const fp = proj(b.front.lat, b.front.lon), bp = proj(b.back.lat, b.back.lon);
+      {(() => {
+        const d = selectedHazardDistance(selected, hole, anchorLat, anchorLon);
+        if (!d) return null;
+        const fp = proj(d.front.lat, d.front.lon), bp = proj(d.back.lat, d.back.lon);
         return (
-          <React.Fragment key={`bd-${i}`}>
-            <DistLabel x={fp.x} y={fp.y} text={`${Math.round(displayDistance(b.frontYards, distanceUnit))}${mapUnit}`} />
-            <DistLabel x={bp.x} y={bp.y} text={`${Math.round(displayDistance(b.backYards, distanceUnit))}${mapUnit}`} />
+          <React.Fragment>
+            <DistLabel x={fp.x} y={fp.y} text={`${Math.round(displayDistance(d.frontYards, distanceUnit))}${mapUnit}`} />
+            <DistLabel x={bp.x} y={bp.y} text={`${Math.round(displayDistance(d.backYards, distanceUnit))}${mapUnit}`} />
           </React.Fragment>
         );
-      })}
-      {hazardDistances.map((h, i) => {
-        const fp = proj(h.front.lat, h.front.lon), bp = proj(h.back.lat, h.back.lon);
-        return (
-          <React.Fragment key={`hd-${i}`}>
-            <DistLabel x={fp.x} y={fp.y} text={`${Math.round(displayDistance(h.frontYards, distanceUnit))}${mapUnit}`} />
-            <DistLabel x={bp.x} y={bp.y} text={`${Math.round(displayDistance(h.backYards, distanceUnit))}${mapUnit}`} />
-          </React.Fragment>
-        );
-      })}
+      })()}
       <circle cx={teeP.x} cy={teeP.y} r={fontSize * 0.5} fill="#FBF9F2" stroke={C.fairway} strokeWidth={strokeW * 1.6} />
       {greenPointP && <circle cx={greenPointP.x} cy={greenPointP.y} r={fontSize * 0.55} fill={C.turf} stroke="#FBF9F2" strokeWidth={strokeW} />}
     </svg>
@@ -2393,6 +2444,10 @@ function HoleDiagramVector({ hole, bearing, distanceUnit, bunkerDistances, hazar
    Always rotated to the line of attack when a bearing exists, same as GreenViewModal, no toggle. */
 function HoleViewModal({ hole, fromLat, fromLon, distanceUnit, onClose }) {
   const [viewMode, setViewMode] = useState("satellite"); // "satellite" | "diagram" (5 Nov)
+  /* 14 Dec — tap-to-reveal selection, lifted up here (rather than owned separately by the
+     satellite JSX and HoleDiagramVector) so the selected bunker/hazard survives the Satellite/
+     Diagram toggle instead of resetting every time the user switches views. */
+  const [selectedHazard, setSelectedHazard] = useState(null);
   const anchorLat = fromLat ?? hole.teeLat;
   const anchorLon = fromLon ?? hole.teeLon;
   const unitLabel = distanceUnit === "m" ? "m" : "yd";
@@ -2447,8 +2502,11 @@ function HoleViewModal({ hole, fromLat, fromLon, distanceUnit, onClose }) {
   const bounds = boundsPoints.length > 1 ? L.latLngBounds(boundsPoints) : null;
   const singlePoint = boundsPoints.length === 1 ? boundsPoints[0] : null;
 
-  const bunkerDistances = bunkerCarryDistances(hole.bunkers, anchorLat, anchorLon);
-  const hazardDistances = waterHazardCarryDistances(hole.hazards, anchorLat, anchorLon);
+  /* 14 Dec — tap-to-reveal: only the currently-selected bunker/hazard gets a distance computed
+     (see selectedHazardDistance above), replacing the old always-on bunkerDistances/
+     hazardDistances arrays computed for every mapped shape. */
+  const selectedDist = selectedHazardDistance(selectedHazard, holeForDisplay, anchorLat, anchorLon);
+  const hasAnyHazards = (hole.bunkers || []).length > 0 || (hole.hazards || []).length > 0;
 
   if (!bounds && !singlePoint) {
     return (
@@ -2504,7 +2562,7 @@ function HoleViewModal({ hole, fromLat, fromLon, distanceUnit, onClose }) {
             <div style={{ position: "absolute", top: 6, left: "50%", transform: "translateX(-50%)", zIndex: 500, fontSize: 18, color: C.white, textShadow: "0 1px 3px rgba(0,0,0,0.6)", pointerEvents: "none" }}>⬆</div>
           )}
           {viewMode === "diagram" ? (
-            <HoleDiagramVector hole={holeForDisplay} bearing={bearing} distanceUnit={distanceUnit} bunkerDistances={bunkerDistances} hazardDistances={hazardDistances} />
+            <HoleDiagramVector hole={holeForDisplay} bearing={bearing} distanceUnit={distanceUnit} anchorLat={anchorLat} anchorLon={anchorLon} selected={selectedHazard} onSelect={setSelectedHazard} />
           ) : (
             <RotatedSurveyMap points={boundsPoints} singlePointZoom={17} bearing={bearing} padding={24}>
               <TileLayer
@@ -2521,33 +2579,48 @@ function HoleViewModal({ hole, fromLat, fromLon, distanceUnit, onClose }) {
               {(hole.fairways || []).map((vertices, i) => (
                 <Polygon key={`fairway-${i}`} positions={vertices.map((p) => [p.lat, p.lon])} pathOptions={{ color: "#7FA05E", weight: 1, fillColor: "#9DBE7E", fillOpacity: 0.2 }} />
               ))}
+              {/* 14 Dec — tappable bunkers/hazards (see selectedHazard state above). This view is
+                 read-only (no click-to-place behavior, unlike DriveMapModal), so no
+                 stopPropagation is needed on these clicks. */}
               {(hole.bunkers || []).map((vertices, i) => (
-                <Polygon key={`bunker-${i}`} positions={vertices.map((p) => [p.lat, p.lon])} pathOptions={{ color: C.brass, weight: 1, fillColor: C.brass, fillOpacity: 0.45 }} />
+                <Polygon
+                  key={`bunker-${i}`}
+                  positions={vertices.map((p) => [p.lat, p.lon])}
+                  pathOptions={{
+                    color: C.brass, weight: selectedHazard?.type === "bunker" && selectedHazard.index === i ? 3 : 1,
+                    fillColor: C.brass, fillOpacity: 0.45,
+                  }}
+                  eventHandlers={{ click: () => setSelectedHazard((prev) => toggleHazardSelection(prev, "bunker", i)) }}
+                />
               ))}
               {(hole.hazards || []).map((hz, i) => (
-                <Polygon key={`hazard-${i}`} positions={hz.vertices.map((p) => [p.lat, p.lon])} pathOptions={{ color: "#2f6f8f", weight: 1, fillColor: "#2f6f8f", fillOpacity: 0.4 }} />
+                <Polygon
+                  key={`hazard-${i}`}
+                  positions={hz.vertices.map((p) => [p.lat, p.lon])}
+                  pathOptions={{
+                    color: "#2f6f8f", weight: selectedHazard?.type === "hazard" && selectedHazard.index === i ? 3 : 1,
+                    fillColor: "#2f6f8f", fillOpacity: 0.4,
+                  }}
+                  eventHandlers={{ click: () => setSelectedHazard((prev) => toggleHazardSelection(prev, "hazard", i)) }}
+                />
               ))}
-              {bunkerDistances.map((b, i) => (
-                <React.Fragment key={`bunker-d-${i}`}>
-                  <Marker position={[b.front.lat, b.front.lon]} icon={distanceLabelIcon(`${Math.round(displayDistance(b.frontYards, distanceUnit))}${mapUnit}`)} />
-                  <Marker position={[b.back.lat, b.back.lon]} icon={distanceLabelIcon(`${Math.round(displayDistance(b.backYards, distanceUnit))}${mapUnit}`)} />
+              {selectedDist && (
+                <React.Fragment>
+                  <Marker position={[selectedDist.front.lat, selectedDist.front.lon]} icon={distanceLabelIcon(`${Math.round(displayDistance(selectedDist.frontYards, distanceUnit))}${mapUnit}`)} />
+                  <Marker position={[selectedDist.back.lat, selectedDist.back.lon]} icon={distanceLabelIcon(`${Math.round(displayDistance(selectedDist.backYards, distanceUnit))}${mapUnit}`)} />
                 </React.Fragment>
-              ))}
-              {hazardDistances.map((h, i) => (
-                <React.Fragment key={`hazard-d-${i}`}>
-                  <Marker position={[h.front.lat, h.front.lon]} icon={distanceLabelIcon(`${Math.round(displayDistance(h.frontYards, distanceUnit))}${mapUnit}`)} />
-                  <Marker position={[h.back.lat, h.back.lon]} icon={distanceLabelIcon(`${Math.round(displayDistance(h.backYards, distanceUnit))}${mapUnit}`)} />
-                </React.Fragment>
-              ))}
+              )}
               {hasGreenPolygon && <Polygon positions={hole.greenPolygon.map((p) => [p.lat, p.lon])} pathOptions={{ color: C.white, weight: 2, fillColor: C.turf, fillOpacity: 0.35 }} />}
               {hole.teeLat != null && <Marker position={[hole.teeLat, hole.teeLon]} icon={teeIcon} />}
               {hole.greenLat != null && <Marker position={[hole.greenLat, hole.greenLon]} icon={greenIcon} />}
             </RotatedSurveyMap>
           )}
         </div>
-        {(bunkerDistances.length > 0 || hazardDistances.length > 0) && (
+        {hasAnyHazards && (
           <div style={{ fontFamily: sans, fontSize: 11, color: C.turf, marginTop: 6, flexShrink: 0 }}>
-            ⛳ Numbers on the map show front/back carry distance to each bunker/hazard from {fromLat != null ? "where you are now" : "the tee"}.
+            {selectedDist
+              ? `⛳ Front/back carry distance to this ${selectedDist.kind === "bunker" ? "bunker" : "hazard"} from ${fromLat != null ? "where you are now" : "the tee"} — tap it again to hide.`
+              : "⛳ Tap a bunker or hazard to see its front/back carry distance."}
           </div>
         )}
         {distanceToGreen != null && (
