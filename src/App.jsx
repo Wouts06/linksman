@@ -832,7 +832,24 @@ async function fetchCourseGeometryFromDB(candidate) {
   if (res.status === 404) return null;
   if (!res.ok) throw new Error("Course geometry lookup failed");
   const data = await res.json();
-  return { holes: data.holes || [], teeSets: [] };
+  const holes = data.holes || [];
+  // 15 Dec -- bunkers/hazards/fairways now arrive ONCE at the top level of this response, not
+  // duplicated onto every hole (see course-geometry.php's 15 Dec comment for why: the old
+  // per-hole duplication was harmless in memory but made both golf-courses.json and this
+  // endpoint's own response ~26x bigger than necessary once serialized to JSON). Re-attach the
+  // same shared arrays onto every hole here, mirroring collectAllPolygons's identical pattern for
+  // the live-OSM path below, so every downstream consumer (applyOSMHoles, HoleViewModal,
+  // HoleDiagramVector, etc.) still sees hole.bunkers/.hazards/.fairways populated exactly as
+  // before -- this is a pure transport optimization, not a behavior change.
+  const bunkers = data.bunkers && data.bunkers.length ? data.bunkers : null;
+  const hazards = data.hazards && data.hazards.length ? data.hazards : null;
+  const fairways = data.fairways && data.fairways.length ? data.fairways : null;
+  for (const h of holes) {
+    h.bunkers = bunkers;
+    h.hazards = hazards;
+    h.fairways = fairways;
+  }
+  return { holes, teeSets: [] };
 }
 
 async function fetchWithTimeout(url, options, timeoutMs) {
