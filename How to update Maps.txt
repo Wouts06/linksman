@@ -1,0 +1,30 @@
+Good question — and good news, it’s much lighter than the first-time setup. Everything’s already in place
+(the database table, the PHP files, your secret key in config.php), so refreshing the data is just: get a fresher extract,
+re-run the extractor, re-upload one file, hit one URL.
+
+The procedure, step by step:
+
+Re-download the regional extract. Go to https://download.geofabrik.de/africa/south-africa-latest.osm.pbf 
+and save it into C:\6 - Claude\Linksman\scripts\golfdb\ again (same as before — it’ll likely save with a new dated filename again, 
+just use whatever name it actually saves as). One thing worth knowing: Geofabrik only refreshes these extracts roughly once a day, 
+so if you just finished editing something on OpenStreetMap, give it a day before this will actually pick up your change 
+— editing on osm.org itself is immediate, but the downloadable extract lags behind it.
+
+Re-run the extraction, same command as before but pointing at the new file:
+cd "C:\6 - Claude\Linksman\scripts\golfdb"
+node extract.mjs <whatever-the-new-filename-is>.osm.pbf golf-courses.json
+
+This overwrites the old golf-courses.json with a fresh one. (No need to re-run npm install — the dependency’s already there from last time.)
+
+Upload the new golf-courses.json to the linksman-api/ folder on your server via File Manager, same spot as before — just overwrite the old one
+with the same filename.
+Re-trigger the import by visiting the same URL again:
+https://tarakona.co.za/linksman-api/import-courses.php?key=3F84pNj9RQxOXEtLhhIfOK5L6QtqUaCr
+
+import-courses.php does a full replace (truncate + reload), not a merge — so this is always safe to re-run, and there’s never anything 
+to get out of sync between runs.
+
+That’s the whole thing — no code changes, no schema changes, no key changes needed ever again unless you want to rotate the secret key. 
+If you want, I can also just hand you this as a quick reference doc for next time, or if doing all four steps manually ever starts to feel tedious,
+I could build you a single script that chains steps 1-2 together (it can’t do the browser upload/trigger parts for you, since that needs your hosting login)
+— let me know if that’d be worth it.

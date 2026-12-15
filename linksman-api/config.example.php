@@ -24,3 +24,9 @@ define('ALLOWED_ORIGIN', 'https://linksman-six.vercel.app');
 
 // Session tokens are valid for this many days before a user has to log in again.
 define('SESSION_DAYS', 30);
+
+// A password of your own choosing (anything, e.g. a long random string) that gates
+// import-courses.php -- that endpoint reloads the whole golf-course database from a local file,
+// so it shouldn't be runnable by just anyone who finds the URL. You'll pass this same value as
+// ?key=... when you visit import-courses.php after uploading a fresh golf-courses.json.
+define('ADMIN_IMPORT_KEY', 'change-this-to-your-own-secret');

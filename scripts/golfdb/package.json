@@ -1,0 +1,9 @@
+{
+  "name": "linksman-golfdb",
+  "private": true,
+  "type": "module",
+  "description": "One-time/periodic offline extraction of golf course data from an OpenStreetMap regional extract -- no Overpass API involved. See README.md in this folder.",
+  "dependencies": {
+    "pbf": "^5.1.2"
+  }
+}

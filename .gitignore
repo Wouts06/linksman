@@ -21,3 +21,11 @@ yarn-error.log*
 # linksman-api deploys straight to InterWorx hosting, not through git/Vercel —
 # config.php holds real DB credentials and must never be committed
 linksman-api/config.php
+
+# 15 Dec -- offline golf-course extraction (scripts/golfdb, see its README): regional Geofabrik
+# .osm.pbf downloads are 300-400+ MB, well past GitHub's 100MB per-file limit, and golf-courses.json
+# is a generated artifact uploaded straight to linksman-api's own hosting (not through git/Vercel at
+# all) -- neither belongs in this repo. Named narrowly (south-africa-*, not *.osm.pbf) so this never
+# matches relation_fixture.osm.pbf, the tiny (~600 byte) test fixture that IS meant to stay committed.
+scripts/golfdb/south-africa-*.osm.pbf
+scripts/golfdb/golf-courses.json

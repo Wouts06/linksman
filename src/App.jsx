@@ -7118,13 +7118,37 @@ function ResetPasswordScreen({ token, onDone }) {
 }
 
 /* Small account panel (25 Sep) — opened from the header's account chip once logged in.
-   Just shows who's signed in and offers to log out; there's nothing else to manage yet. */
-function AccountModal({ user, onClose, onLogout }) {
+   Shows who's signed in, offers to log out, and (15 Dec) a "Data" section with two account-wide
+   data-maintenance actions: exporting round data as a JSON backup, and clearing just the cached
+   OpenStreetMap course lookups (golf:osmHoleCache) without touching rounds/players/courses/
+   settings at all. Both grew out of a real request after offline-import troubleshooting made it
+   obvious there was no safe way to do either (the only prior option was clearing the browser's
+   entire site data, which would have wiped round history too). */
+function AccountModal({ user, onClose, onLogout, onExportRounds, onClearCourseCache }) {
+  const [cacheClearedAt, setCacheClearedAt] = useState(null);
+  function handleClearCache() {
+    onClearCourseCache();
+    setCacheClearedAt(Date.now());
+  }
   return (
     <div style={{ position: "fixed", inset: 0, background: "rgba(20,20,16,0.55)", zIndex: 1100, display: "flex", alignItems: "center", justifyContent: "center", padding: 14 }} onClick={onClose}>
       <div style={{ background: C.paper, borderRadius: 10, padding: 20, width: "100%", maxWidth: 300 }} onClick={(e) => e.stopPropagation()}>
         <div style={{ fontFamily: serif, fontSize: 17, color: C.fairway, marginBottom: 2 }}>{user?.name || "Account"}</div>
         <div style={{ fontFamily: sans, fontSize: 13, color: C.turf, marginBottom: 16, overflowWrap: "anywhere" }}>{user?.email}</div>
+
+        <div style={{ fontFamily: sans, fontSize: 11, color: C.turf, textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 6 }}>Data</div>
+        <button style={{ ...btnGhost, width: "100%", boxSizing: "border-box" }} onClick={onExportRounds}>⬇ Export round data</button>
+        <div style={{ fontFamily: sans, fontSize: 11, color: C.turf, marginTop: 6, marginBottom: 14 }}>
+          Downloads a .json backup of your rounds, players, courses and settings.
+        </div>
+
+        <button style={{ ...btnGhost, width: "100%", boxSizing: "border-box" }} onClick={handleClearCache}>🗄 Clear course cache</button>
+        <div style={{ fontFamily: sans, fontSize: 11, color: C.turf, marginTop: 6, marginBottom: 16 }}>
+          {cacheClearedAt
+            ? "✓ Cleared — course lookups will re-check OpenStreetMap next time, just like the first time you ever looked each one up. Your rounds, players and saved courses are untouched."
+            : "Forces every course to re-check OpenStreetMap next time it's opened, instead of using a saved local copy — useful after you've edited something on OSM yourself. Doesn't touch your rounds, players, or saved courses."}
+        </div>
+
         <button style={{ ...btnGhost, width: "100%", boxSizing: "border-box", borderColor: C.flag, color: C.flag }} onClick={onLogout}>Log out</button>
         <button style={{ ...btnGhost, width: "100%", boxSizing: "border-box", marginTop: 8 }} onClick={onClose}>Close</button>
       </div>
@@ -7148,6 +7172,14 @@ export default function App() {
   const [activeRound, setActiveRound] = useState(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const compact = tab === "play" && !!activeRound;
+
+  /* 15 Dec -- bumped by clearCourseCache below, and threaded onto CoursesTab as its React `key`
+     (see that element further down), purely so clearing golf:osmHoleCache takes effect
+     immediately even if CoursesTab is already mounted. CoursesTab reads the cache once at mount
+     (`useState(() => loadOSMCache())`), so just rewriting localStorage while it's already
+     mounted would silently do nothing until the user happened to switch tabs away and back --
+     changing `key` forces React to unmount/remount it, which re-reads the (now-empty) cache. */
+  const [cacheVersion, setCacheVersion] = useState(0);
 
   /* ---- account / server sync (25 Sep) ----
      authUser is null until someone's logged in, which gates the whole app behind
@@ -7277,6 +7309,42 @@ export default function App() {
     pushToServer(authTokenRef, "rounds", next);
   }, []);
 
+  /* 15 Dec -- "export my round data" / "clear only the course cache without losing my round
+     data" -- a real user request after the offline-import troubleshooting made it obvious there
+     was no way to do either. These two are deliberately independent of each other and of
+     everything else: exportRoundData is a pure read (never touches localStorage), and
+     clearCourseCache touches ONLY golf:osmHoleCache -- never golf:rounds/players/courses/
+     settings/mePlayerId, so it can never lose round history the way clearing a browser's full
+     site data would. Both live in AccountModal (opened from the header's account chip), grouped
+     under a "Data" section below the login-related controls -- these are account-wide data
+     actions, not something that belongs on any one tab. */
+  const exportRoundData = useCallback(() => {
+    const payload = {
+      app: "Linksman",
+      exportedAt: new Date().toISOString(),
+      version: 1,
+      rounds,
+      players,
+      courses,
+      mePlayerId,
+      settings: { distanceUnit, voiceWakeWord },
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `linksman-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  }, [rounds, players, courses, mePlayerId, distanceUnit, voiceWakeWord]);
+
+  const clearCourseCache = useCallback(() => {
+    saveKey("golf:osmHoleCache", {});
+    setCacheVersion((v) => v + 1); // forces CoursesTab (keyed on this) to remount and re-read
+  }, []);
+
   const requestLocation = useCallback(() => {
     return new Promise((resolve) => {
       if (!navigator.geolocation) { resolve(null); return; }
@@ -7388,12 +7456,12 @@ export default function App() {
       </div>
       <div style={{ maxWidth: 960, margin: "0 auto", padding: "22px 20px 60px" }}>
         {tab === "play" && <PlayTab courses={courses} players={players} setPlayers={setPlayers} rounds={rounds} setRounds={setRounds} distanceUnit={distanceUnit} mePlayerId={mePlayerId} voiceWakeWord={voiceWakeWord} onActiveRoundChange={setActiveRound} />}
-        {tab === "courses" && <CoursesTab courses={courses} setCourses={setCourses} location={location} requestLocation={requestLocation} distanceUnit={distanceUnit} />}
+        {tab === "courses" && <CoursesTab key={cacheVersion} courses={courses} setCourses={setCourses} location={location} requestLocation={requestLocation} distanceUnit={distanceUnit} />}
         {tab === "players" && <PlayersTab players={players} setPlayers={setPlayers} distanceUnit={distanceUnit} mePlayerId={mePlayerId} setMePlayerId={setMePlayerId} voiceWakeWord={voiceWakeWord} setVoiceWakeWord={setVoiceWakeWord} />}
         {tab === "history" && <HistoryTab rounds={rounds} players={players} courses={courses} distanceUnit={distanceUnit} />}
       </div>
       {accountOpen && (
-        <AccountModal user={authUser} onClose={() => setAccountOpen(false)} onLogout={logout} />
+        <AccountModal user={authUser} onClose={() => setAccountOpen(false)} onLogout={logout} onExportRounds={exportRoundData} onClearCourseCache={clearCourseCache} />
       )}
     </div>
   );

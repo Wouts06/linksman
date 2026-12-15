@@ -4,9 +4,20 @@
 // import into the app's own database. See README-golfdb.md for usage.
 import { readOsmPbf } from "./pbf-osm-reader.mjs";
 import { haversineMeters, farthestVertexFrom, nearestVertexFrom, centroid, pointInPolygon, holeCompleteness, nearestHoleNumber } from "./geo.mjs";
+import { pathToFileURL } from "url";
 
+// 14 Dec -- "fairway" added here (it was entirely missing from this set before, so a course's
+// fairway shape was never collected by this offline pipeline at all, even though App.jsx's live
+// path has drawn fairways since 5 Nov -- known, previously-unaddressed technical debt, fixed
+// alongside the Durbanville bunker-attribution bug below since both land in the same places).
 const GOLF_WAY_VALUES = new Set(["hole", "tee", "green", "bunker", "water_hazard", "lateral_water_hazard", "fairway"]);
 const GOLF_NODE_VALUES = new Set(["tee", "green", "bunker"]); // "hole" is never a node in practice
+
+// 14 Dec -- which golf=* values this pipeline will accept as a RELATION (multipolygon), mirroring
+// api/osm-holes.js's GOLF_FILTERS relation entries exactly: green/bunker/water_hazard/
+// lateral_water_hazard/fairway, but deliberately NOT hole or tee -- the live path never queries
+// those as relations either, since a hole/tee doesn't need multi-way assembly in practice.
+const GOLF_RELATION_VALUES = new Set(["green", "bunker", "water_hazard", "lateral_water_hazard", "fairway"]);
 
 function isWanted(tags) {
   if (!tags) return false;
@@ -15,12 +26,81 @@ function isWanted(tags) {
   return false;
 }
 
+// 8 Nov -- some real-world courses are mapped on OSM as TWO (or more) separate
+// `leisure=golf_course` ways instead of one (Metropolitan Golf Course, Cape Town, is the known
+// real case: a 10-hole way and an 8-hole way, zero overlap). This pipeline used to build one
+// `courseAnchors` entry per golf_course way/node with no merging at all, so a split course like
+// that came out of extract.mjs as TWO separate importable courses -- confirmed by the user
+// re-running the extractor and getting Metropolitan twice from "find courses near me" (which
+// reads straight from this pipeline's output via the osm_courses table), while the live "search
+// by name" flow showed it correctly merged into one, because THAT path already had this exact
+// fix (combineMultiWayCourseResults in src/App.jsx, 6 Nov) -- this pipeline was just never given
+// the equivalent. Mirrors that fix's name+proximity logic as closely as this pipeline's own
+// anchor shape allows: same normalized-name grouping, same reasoning for why proximity clustering
+// matters (a same-named "Municipal Golf Course" in a different city must never merge), same
+// radius. Deliberately not reusing MULTI_WAY_MERGE_RADIUS_MILES's exact haversine() (that one
+// returns miles; this pipeline's own haversineMeters from geo.mjs returns meters), so the radius
+// is converted once below instead.
+function normalizeCourseName(name) {
+  return (name || "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+const MULTI_WAY_MERGE_RADIUS_METERS = 3 * 1609.344; // same ~3 miles as App.jsx's live-path merge
+
+function mergeMultiWayCourseAnchors(anchors) {
+  // An anchor with no name (rare -- most leisure=golf_course elements are named) has nothing
+  // safe to match against, so it's left alone, exactly like combineMultiWayCourseResults leaves
+  // non-golf_course search results untouched.
+  const named = anchors.filter((a) => a.name);
+  const unnamed = anchors.filter((a) => !a.name);
+
+  const byName = new Map();
+  for (const a of named) {
+    const key = normalizeCourseName(a.name);
+    if (!byName.has(key)) byName.set(key, []);
+    byName.get(key).push(a);
+  }
+
+  const merged = [];
+  for (const group of byName.values()) {
+    if (group.length === 1) {
+      merged.push(group[0]);
+      continue;
+    }
+    // Cluster by proximity to each cluster's own first member -- a same-named course on the
+    // other side of the country (or world) stays its own separate, un-merged anchor.
+    const clusters = [];
+    for (const a of group) {
+      const cluster = clusters.find((c) => haversineMeters(c[0].lat, c[0].lon, a.lat, a.lon) <= MULTI_WAY_MERGE_RADIUS_METERS);
+      if (cluster) cluster.push(a);
+      else clusters.push([a]);
+    }
+    for (const cluster of clusters) {
+      if (cluster.length === 1) {
+        merged.push(cluster[0]);
+        continue;
+      }
+      const c = centroid(cluster.map((a) => ({ lat: a.lat, lon: a.lon })));
+      merged.push({
+        id: cluster.map((a) => a.id).join("+"),
+        name: cluster[0].name,
+        polygons: cluster.flatMap((a) => a.polygons), // every member way's own polygon kept, so
+        // point-in-polygon containment below still works against either half of the merged course
+        lat: c.lat,
+        lon: c.lon,
+      });
+    }
+  }
+  return [...merged, ...unnamed];
+}
+
 async function run(inputPath, outputPath) {
-  console.log(`Pass 1/2: scanning ${inputPath} for golf-tagged nodes and ways...`);
+  console.log(`Pass 1/3: scanning ${inputPath} for golf-tagged nodes, ways, and relations...`);
   const taggedNodes = []; // {id, lat, lon, tags}
   const taggedWays = []; // {id, tags, refs}
+  const wantedRelations = []; // {id, tags, members: [{type, ref, role}]}
   const neededNodeIds = new Set();
-  let totalNodes = 0, totalWays = 0;
+  const neededMemberWayIds = new Set();
+  let totalNodes = 0, totalWays = 0, totalRelations = 0;
   const t0 = Date.now();
 
   await readOsmPbf(
@@ -35,12 +115,48 @@ async function run(inputPath, outputPath) {
         taggedWays.push(w);
         for (const id of w.refs) neededNodeIds.add(id);
       }
+    },
+    // 14 Dec -- relations are read now (previously not at all -- see pbf-osm-reader.mjs). Only
+    // the specific golf=* relation values the live path also fetches as relations are kept (see
+    // GOLF_RELATION_VALUES above); every member way id a kept relation references is noted here
+    // so pass 2 below can go find those ways even though they're very likely NOT individually
+    // golf-tagged themselves (that's the normal/expected shape of a multipolygon: the relation
+    // carries the tags, its member ways usually carry none).
+    (r) => {
+      totalRelations++;
+      if (r.tags && r.tags.golf && GOLF_RELATION_VALUES.has(r.tags.golf)) {
+        wantedRelations.push(r);
+        for (const m of r.members) if (m.type === "way") neededMemberWayIds.add(m.ref);
+      }
     }
   );
-  console.log(`  scanned ${totalNodes.toLocaleString()} nodes, ${totalWays.toLocaleString()} ways in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
-  console.log(`  found ${taggedNodes.length} tagged nodes, ${taggedWays.length} tagged ways; need coordinates for ${neededNodeIds.size.toLocaleString()} way-member nodes`);
+  console.log(`  scanned ${totalNodes.toLocaleString()} nodes, ${totalWays.toLocaleString()} ways, ${totalRelations.toLocaleString()} relations in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+  console.log(`  found ${taggedNodes.length} tagged nodes, ${taggedWays.length} tagged ways, ${wantedRelations.length} wanted relation(s) (referencing ${neededMemberWayIds.size.toLocaleString()} member way(s)); need coordinates for ${neededNodeIds.size.toLocaleString()} way-member nodes so far`);
 
-  console.log(`Pass 2/2: resolving coordinates for those ${neededNodeIds.size.toLocaleString()} nodes...`);
+  // Pass 2/3 -- a relation's member ways are the one thing pass 1 above could never have picked
+  // up via isWanted(), precisely because they're typically untagged plain ways (see the comment
+  // on wantedRelations above). Re-scan ways once more, this time just to fetch the specific
+  // member way ids pass 1 flagged as needed, regardless of their own tags, and fold their node
+  // refs into the same neededNodeIds set so the coordinate-resolution pass below covers them too.
+  // Skipped entirely (zero extra I/O) when no wanted relation was found, which is the common case
+  // for a lightly-relation-mapped region.
+  const memberWaysById = new Map();
+  if (neededMemberWayIds.size) {
+    console.log(`Pass 2/3: resolving ${neededMemberWayIds.size.toLocaleString()} relation member way(s)...`);
+    await readOsmPbf(
+      inputPath,
+      () => {},
+      (w) => {
+        if (neededMemberWayIds.has(w.id)) {
+          memberWaysById.set(w.id, w);
+          for (const id of w.refs) neededNodeIds.add(id);
+        }
+      }
+    );
+    console.log(`  resolved ${memberWaysById.size.toLocaleString()} / ${neededMemberWayIds.size.toLocaleString()} relation member ways; need coordinates for ${neededNodeIds.size.toLocaleString()} nodes in total`);
+  }
+
+  console.log(`Pass 3/3: resolving coordinates for those ${neededNodeIds.size.toLocaleString()} nodes...`);
   const t1 = Date.now();
   const nodeLocations = new Map();
   for (const n of taggedNodes) if (neededNodeIds.has(n.id)) nodeLocations.set(n.id, { lat: n.lat, lon: n.lon });
@@ -53,36 +169,75 @@ async function run(inputPath, outputPath) {
   );
   console.log(`  resolved ${nodeLocations.size.toLocaleString()} / ${neededNodeIds.size.toLocaleString()} needed node coordinates in ${((Date.now() - t1) / 1000).toFixed(1)}s`);
   if (nodeLocations.size < neededNodeIds.size) {
-    console.warn(`  WARNING: ${neededNodeIds.size - nodeLocations.size} referenced nodes were never found -- some way geometry may be incomplete (normal if the extract's bbox clips a way at its edge).`);
+    console.warn(`  WARNING: ${neededNodeIds.size - nodeLocations.size} referenced nodes were never found -- some way/relation geometry may be incomplete (normal if the extract's bbox clips a way at its edge).`);
   }
 
-  // Resolve every tagged way's full vertex geometry now that we have the coordinates.
+  // Resolve every tagged way's, and every relation member way's, full vertex geometry now that
+  // we have the coordinates.
   for (const w of taggedWays) {
     w.geometry = w.refs.map((id) => nodeLocations.get(id)).filter(Boolean);
   }
+  for (const w of memberWaysById.values()) {
+    w.geometry = w.refs.map((id) => nodeLocations.get(id)).filter(Boolean);
+  }
+
+  // Build one synthetic "way-shaped" element per wanted relation -- mirrors
+  // api/osm-holes.js's fetchFromPrimaryAPI relation handling exactly (see that file's longer
+  // comment, 6 Nov relation round): concatenate the "outer"-role member ways' own geometry into
+  // one flat array, falling back to every member way if none is explicitly tagged "outer" (some
+  // mappers leave the role blank on a simple single-ring multipolygon). Emitting this as a plain
+  // {tags, geometry} object, shape-compatible with a real tagged way, means every piece of
+  // downstream code below (assignCourse, the bucket switch, the bunker/hazard/fairway collection)
+  // needs zero changes to treat a relation-sourced bunker/hazard/green/fairway identically to a
+  // plain-way one.
+  const relationElements = [];
+  for (const r of wantedRelations) {
+    const outerIds = r.members.filter((m) => m.type === "way" && m.role === "outer").map((m) => m.ref);
+    const idsToUse = outerIds.length ? outerIds : r.members.filter((m) => m.type === "way").map((m) => m.ref);
+    const geometry = idsToUse.flatMap((id) => (memberWaysById.get(id) ? memberWaysById.get(id).geometry : []));
+    if (!geometry.length) continue; // member ways weren't resolvable -- e.g. clipped at the extract's edge
+    relationElements.push({ id: `relation/${r.id}`, tags: r.tags, geometry });
+  }
+  if (wantedRelations.length) {
+    console.log(`  resolved ${relationElements.length} / ${wantedRelations.length} wanted relation(s) to real geometry`);
+  }
 
   // --- Course anchors: leisure=golf_course ways (polygon, preferred) and nodes (point only) ---
-  const courseAnchors = [];
+  // `polygons` is an array (not a single `polygon`) specifically so a merged multi-way course
+  // (see mergeMultiWayCourseAnchors below) can carry every member way's own ring forward --
+  // point-in-polygon containment needs to check against whichever half of the course a given
+  // element actually falls inside, not just the first one.
+  let courseAnchors = [];
   for (const w of taggedWays) {
     if (w.tags.leisure !== "golf_course") continue;
     if (w.geometry.length < 3) continue; // not a usable ring
     const c = centroid(w.geometry);
-    courseAnchors.push({ id: `way/${w.id}`, name: w.tags.name || null, polygon: w.geometry, lat: c.lat, lon: c.lon });
+    courseAnchors.push({ id: `way/${w.id}`, name: w.tags.name || null, polygons: [w.geometry], lat: c.lat, lon: c.lon });
   }
   for (const n of taggedNodes) {
     if (n.tags.leisure !== "golf_course") continue;
-    courseAnchors.push({ id: `node/${n.id}`, name: n.tags.name || null, polygon: null, lat: n.lat, lon: n.lon });
+    courseAnchors.push({ id: `node/${n.id}`, name: n.tags.name || null, polygons: [], lat: n.lat, lon: n.lon });
   }
-  console.log(`Found ${courseAnchors.length} golf_course anchors (${courseAnchors.filter((c) => c.polygon).length} with a mapped boundary, ${courseAnchors.filter((c) => !c.polygon).length} point-only)`);
+  const preMergeCount = courseAnchors.length;
+  courseAnchors = mergeMultiWayCourseAnchors(courseAnchors);
+  if (courseAnchors.length < preMergeCount) {
+    console.log(`Merged ${preMergeCount} golf_course anchors down to ${courseAnchors.length} (same-named, nearby multi-way courses combined -- e.g. Metropolitan Golf Course's 10-hole + 8-hole ways)`);
+  }
+  console.log(`Found ${courseAnchors.length} golf_course anchors (${courseAnchors.filter((c) => c.polygons.length).length} with at least one mapped boundary, ${courseAnchors.filter((c) => !c.polygons.length).length} point-only)`);
 
   // --- Assign every golf=* element to the course anchor it belongs to ---
-  const golfWayElements = taggedWays.filter((w) => w.tags.golf && GOLF_WAY_VALUES.has(w.tags.golf) && w.geometry.length > 0);
+  // Relation-sourced elements (relationElements) are concatenated in here alongside plain tagged
+  // ways -- same filter, since they're already shaped identically (see the comment above where
+  // relationElements is built).
+  const golfWayElements = [...taggedWays, ...relationElements].filter((w) => w.tags.golf && GOLF_WAY_VALUES.has(w.tags.golf) && w.geometry.length > 0);
   const golfNodeElements = taggedNodes.filter((n) => n.tags.golf && GOLF_NODE_VALUES.has(n.tags.golf));
 
   function assignCourse(lat, lon) {
-    // Prefer actual polygon containment when a course has a mapped boundary.
+    // Prefer actual polygon containment when a course has a mapped boundary -- checked against
+    // EVERY polygon a (possibly merged, multi-way) anchor carries, since an element can fall
+    // inside either half of a split course like Metropolitan's.
     for (const c of courseAnchors) {
-      if (c.polygon && pointInPolygon(lat, lon, c.polygon)) return c;
+      if (c.polygons.some((poly) => pointInPolygon(lat, lon, poly))) return c;
     }
     // Fall back to nearest course anchor by centroid distance (covers point-only anchors, and
     // any element that falls just outside an imperfectly-closed boundary).
@@ -110,8 +265,8 @@ async function run(inputPath, outputPath) {
     else if (w.tags.golf === "green") b.greenEls.push(w);
     else if (w.tags.golf === "bunker") b.bunkerEls.push(w);
     else if (w.tags.golf === "water_hazard" || w.tags.golf === "lateral_water_hazard") b.hazardEls.push(w);
-    else if (w.tags.golf === "fairway") b.fairwayEls.push(w);
     else if (w.tags.golf === "tee") b.teeEls.push(w);
+    else if (w.tags.golf === "fairway") b.fairwayEls.push(w);
   }
   for (const n of golfNodeElements) {
     const course = assignCourse(n.lat, n.lon);
@@ -174,32 +329,52 @@ async function run(inputPath, outputPath) {
       }
     }
 
-    // bunkers / hazards / fairways (5 Nov) -- "both" anchor, same reasoning as the live endpoint
-    function collect(elements) {
-      const byHole = new Map();
-      for (const el of elements) {
-        const c = centroid(el.geometry);
-        const num = nearestHoleNumber(c.lat, c.lon, holes, "both");
-        if (num == null) continue;
-        if (!byHole.has(num)) byHole.set(num, []);
-        byHole.get(num).push(el.geometry);
-      }
-      return byHole;
-    }
-    const bunkersByHole = collect(bunkerEls);
-    const hazardsByHole = collect(hazardEls);
-    const fairwaysByHole = collect(fairwayEls);
-    for (const h of holes) {
-      h.bunkers = bunkersByHole.get(h.number) || null;
-      h.hazards = (hazardsByHole.get(h.number) || []).length ? hazardsByHole.get(h.number).map((vertices) => ({ kind: "water_hazard", vertices })) : null;
-      h.fairways = fairwaysByHole.get(h.number) || null;
-    }
+    // bunkers / hazards / fairways -- "show everything" (14 Dec), replacing the old per-hole
+    // nearest-tee/green single-winner attribution (nearestHoleNumber(..., "both")) that used to
+    // live here. This mirrors src/App.jsx's collectAllPolygons/7 Nov reversal exactly: per the OSM
+    // wiki these features carry no parent-relation linking them to a specific hole at all, so
+    // course membership by nearest-hole-match was always an inferred guess, not real data -- and
+    // a bad guess, confirmed via a real user report (Durbanville Golf Club): the previous
+    // single-winner scheme produced wildly uneven per-hole bunker counts (0 to 7+ per hole) for a
+    // course whose bunkers, re-examined, were genuinely just unevenly distributed, with some
+    // shared/boundary bunkers losing out to whichever neighboring hole's tee/green happened to be
+    // marginally closer. Every hole in the course now gets the IDENTICAL full course-wide list of
+    // every mapped bunker, hazard, and fairway -- consistent with every course imported through
+    // this pipeline ever since 3 Nov behaving differently from the same course fetched live, which
+    // is the whole point of this fix. hazardEls can contain both water_hazard and
+    // lateral_water_hazard elements mixed together (see the bucket switch above) -- each element's
+    // own tags.golf value decides its "kind" below, instead of the old code's hardcoded
+    // "water_hazard" for everything (a secondary bug that silently lost the lateral/non-lateral
+    // distinction for every lateral hazard ever imported).
+    const allBunkers = bunkerEls.filter((el) => el.geometry && el.geometry.length).map((el) => el.geometry);
+    const allFairways = fairwayEls.filter((el) => el.geometry && el.geometry.length).map((el) => el.geometry);
+    const allHazards = hazardEls
+      .filter((el) => el.geometry && el.geometry.length)
+      .map((el) => ({ kind: el.tags && el.tags.golf === "lateral_water_hazard" ? "lateral_water_hazard" : "water_hazard", vertices: el.geometry }));
 
+    // 15 Dec -- stored ONCE per course, not copied onto every hole. The "show everything" fix
+    // above is correct behavior (every hole really does show the identical full course-wide list),
+    // and in the live client path (src/App.jsx's collectAllPolygons) that's free: every hole just
+    // points at the SAME array in memory. But this pipeline writes its result to disk with
+    // JSON.stringify() below, which has no concept of a shared reference -- it inlines the full
+    // list again at every hole that points to it. For an 18-hole course that's the full bunker/
+    // hazard/fairway list repeated 18 times over, which is exactly what blew golf-courses.json up
+    // from ~10MB (3 Nov) to ~270MB on a fresh 14 Dec regeneration and crashed the PHP import with
+    // an out-of-memory kill (confirmed 15 Dec). Holes no longer carry their own bunkers/hazards/
+    // fairways at all (they keep the bunkers: null, hazards: null, fairways: null they're
+    // initialized with above, and are never reassigned) -- import-courses.php stores these three
+    // lists alongside holes in data_json, course-geometry.php serves them back the same way, and
+    // fetchCourseGeometryFromDB in src/App.jsx re-attaches them onto every hole client-side after
+    // fetching, mirroring collectAllPolygons exactly. Net effect: identical behavior, ~26x smaller
+    // golf-courses.json, and ~26x smaller course-geometry.php responses on every course load.
     courses.push({
       name: anchor.name || "Unnamed golf course",
       lat: anchor.lat, lon: anchor.lon,
       holeCount: holes.length,
       holes,
+      bunkers: allBunkers,
+      hazards: allHazards,
+      fairways: allFairways,
     });
   }
 
@@ -210,11 +385,32 @@ async function run(inputPath, outputPath) {
   return courses;
 }
 
-const [, , inputPath, outputPath] = process.argv;
-if (!inputPath) {
-  console.error("Usage: node extract.mjs <input.osm.pbf> [output.json]");
-  process.exit(1);
+// 8 Nov -- guarded behind this import.meta.url check so extract.mjs can also be imported as a
+// plain module (merge_anchors_test.mjs does this, to unit-test mergeMultiWayCourseAnchors
+// directly) without immediately trying to parse process.argv and exit(1) for having no CLI args.
+// Only runs the CLI/usage-check behavior when extract.mjs is itself the script node was invoked
+// with -- an import from another file never matches this.
+//
+// REAL BUG, caught and fixed same day: the first version of this guard compared
+// `import.meta.url` against the literal string `file://${process.argv[1]}` -- which works by
+// coincidence on a POSIX path (`file:///home/you/extract.mjs`) but is wrong on Windows, where
+// `process.argv[1]` is a backslash path with a drive letter (`C:\6 - Claude\...\extract.mjs`)
+// while `import.meta.url` is a proper file:// URL (`file:///C:/6%20-%20Claude/.../extract.mjs` --
+// forward slashes, a THIRD slash before the drive letter, and spaces percent-encoded). Those two
+// strings can never be equal on Windows, so the guard was always false there -- the entire CLI
+// body below silently never ran, on every invocation, regardless of filenames (exactly the "doing
+// absolutely nothing" the user reported running this from `C:\6 - Claude\Linksman\scripts\golfdb`
+// on their own Windows machine). `pathToFileURL()` (Node's own documented way to do this exact
+// comparison portably, built for this -- see Node's "Determining the entry point" docs) builds
+// the correct platform-specific URL from argv[1] instead of hand-rolling one, so this now works
+// identically on Windows, macOS, and Linux.
+if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [, , inputPath, outputPath] = process.argv;
+  if (!inputPath) {
+    console.error("Usage: node extract.mjs <input.osm.pbf> [output.json]");
+    process.exit(1);
+  }
+  run(inputPath, outputPath || "golf-courses.json").catch((e) => { console.error(e); process.exit(1); });
 }
-run(inputPath, outputPath || "golf-courses.json").catch((e) => { console.error(e); process.exit(1); });
 
-export { run };
+export { run, mergeMultiWayCourseAnchors, normalizeCourseName };
