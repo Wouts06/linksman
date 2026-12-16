@@ -91,6 +91,28 @@ const API_BASE = "https://tarakona.co.za/linksman-api";
 /* the only data_key values the server accepts — must match $ALLOWED_KEYS in data.php */
 const SYNCED_KEYS = ["courses", "players", "rounds", "settings", "mePlayerId", "rangefinderDefault"];
 
+/* Shared rounds (15/16 Dec) — a SEPARATE backend + database from everything above, deployed as
+   its own sibling folder on the same hosting account (no spare subdomain on this plan, and kept
+   deliberately out of the main `linksman` database too — see linksman-rounds-api/schema.sql).
+   Reuses the exact same login token every other API_BASE call already carries (this backend
+   validates it against the main database's own sessions table), so there's no second login to
+   build. v1 scope: stroke play only — see PlayTab's shared-round functions below. */
+const ROUNDS_API_BASE = "https://tarakona.co.za/linksman-rounds-api";
+
+/** Thin fetch wrapper for the shared-rounds endpoints — GET when no body, POST (JSON) otherwise.
+    Throws with the server's own {error} message on a non-2xx response, so callers can show it
+    directly rather than a generic "something went wrong." */
+async function sharedRoundFetch(path, token, body) {
+  const res = await fetch(`${ROUNDS_API_BASE}/${path}`, {
+    method: body ? "POST" : "GET",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "Shared round request failed");
+  return data;
+}
+
 /* Pulls this account's data from the server and writes it into localStorage under the
    matching golf:* keys (server wins for any key it has a value for), then pushes up
    anything that's only present locally (server has no row for that key yet — e.g. a
@@ -4964,7 +4986,7 @@ function StrokeHoleCard({ hole, isLast, players, selected, scores, distanceUnit,
 }
 
 /* ================= PLAY TAB ================= */
-function PlayTab({ courses, players, setPlayers, rounds, setRounds, distanceUnit, mePlayerId, voiceWakeWord, onActiveRoundChange }) {
+function PlayTab({ courses, players, setPlayers, rounds, setRounds, distanceUnit, mePlayerId, voiceWakeWord, onActiveRoundChange, authTokenRef, myUserId }) {
   /* resume an in-progress round after an accidental tab/app close — read once at mount */
   const [savedRound] = useState(() => loadKey(ACTIVE_ROUND_KEY, null));
   const [step, setStep] = useState(savedRound ? "scoring" : "setup");
@@ -5004,6 +5026,16 @@ function PlayTab({ courses, players, setPlayers, rounds, setRounds, distanceUnit
   const [startHole, setStartHole] = useState(savedRound?.startHole || 1);
   const [activeIdx, setActiveIdx] = useState(savedRound?.activeIdx ?? 0);
   const [driveModal, setDriveModal] = useState(null);
+  /* Shared rounds (15/16 Dec) — v1 scope: stroke play only (see ROUNDS_API_BASE above). `sharedRound`
+     is the latest known state from the server ({id, joinCode, courseName, holeCount, status,
+     createdByUserId, players: [{userId, displayName, holes, updatedAt}]}), or null when this round
+     isn't shared at all (the normal case, unchanged). Restored from the persisted round bundle
+     (see the save/resume effects below) so a shared round survives an accidental tab close exactly
+     like everything else about an in-progress round already does. */
+  const [sharedRound, setSharedRound] = useState(savedRound?.sharedRound || null);
+  const [sharedRoundBusy, setSharedRoundBusy] = useState(false);
+  const [sharedRoundError, setSharedRoundError] = useState("");
+  const [joinCodeInput, setJoinCodeInput] = useState("");
   const [voiceOn, setVoiceOn] = useState(false);
   const [voiceMsg, setVoiceMsg] = useState("");
   /* recognizer-level errors (mic blocked, Brave's broken backend, etc.) are tracked separately
@@ -5077,8 +5109,8 @@ function PlayTab({ courses, players, setPlayers, rounds, setRounds, distanceUnit
      lose it — only while actively scoring; the setup screen and finished rounds don't persist */
   useEffect(() => {
     if (step !== "scoring") return;
-    saveKey(ACTIVE_ROUND_KEY, { format, courseId, selected, overrides, scores, teamAssign, teeAssign, bbState, startHole, activeIdx, greenTarget, rangefinderEnabled });
-  }, [step, format, courseId, selected, overrides, scores, teamAssign, teeAssign, bbState, startHole, activeIdx, greenTarget, rangefinderEnabled]);
+    saveKey(ACTIVE_ROUND_KEY, { format, courseId, selected, overrides, scores, teamAssign, teeAssign, bbState, startHole, activeIdx, greenTarget, rangefinderEnabled, sharedRound });
+  }, [step, format, courseId, selected, overrides, scores, teamAssign, teeAssign, bbState, startHole, activeIdx, greenTarget, rangefinderEnabled, sharedRound]);
 
   /* tells App() whether a round is actively being scored right now, plus enough to render the
      ribbon's compact header (course name / format) and let its hamburger menu's "Back to
@@ -5095,6 +5127,94 @@ function PlayTab({ courses, players, setPlayers, rounds, setRounds, distanceUnit
     }
     return () => onActiveRoundChange(null);
   }, [step, course, format]);
+
+  /* ---- shared rounds (v1, stroke play only) ----
+     These talk to the brand-new linksman-rounds-api backend (separate folder + separate
+     database on the same host, see ROUNDS_API_BASE/sharedRoundFetch above). They reuse the
+     existing login token (authTokenRef) rather than any new auth system. `sharedRound` here
+     is just the latest known server state; it's polled, never computed locally. */
+  async function createSharedRound() {
+    if (!course) return;
+    setSharedRoundBusy(true);
+    setSharedRoundError("");
+    try {
+      const me = players.find((p) => p.id === mePlayerId);
+      const displayName = me?.name || "Me";
+      const data = await sharedRoundFetch("create-round.php", authTokenRef.current, {
+        courseName: course.name,
+        holeCount: course.holes.length,
+        displayName,
+        format: "stroke",
+      });
+      setSharedRound(data);
+    } catch (e) {
+      setSharedRoundError(e.message || "Couldn't start a shared round.");
+    } finally {
+      setSharedRoundBusy(false);
+    }
+  }
+
+  async function joinSharedRound() {
+    const code = joinCodeInput.trim();
+    if (!code) return;
+    setSharedRoundBusy(true);
+    setSharedRoundError("");
+    try {
+      const me = players.find((p) => p.id === mePlayerId);
+      const displayName = me?.name || "Me";
+      const data = await sharedRoundFetch("join-round.php", authTokenRef.current, {
+        joinCode: code,
+        displayName,
+      });
+      setSharedRound(data);
+      // adopt the shared round's own course/hole-count if we have a matching course locally,
+      // otherwise leave courseId as-is — joining a round doesn't force a course switch here.
+    } catch (e) {
+      setSharedRoundError(e.message || "Couldn't join that round.");
+    } finally {
+      setSharedRoundBusy(false);
+    }
+  }
+
+  function clearSharedRound() {
+    setSharedRound(null);
+    setSharedRoundError("");
+    setJoinCodeInput("");
+  }
+
+  // poll every ~7s while a shared round is active and we're actively scoring — this is the
+  // whole "sync" mechanism (plain HTTP polling, per the user's explicit choice over WebSockets).
+  useEffect(() => {
+    if (!(step === "scoring" && sharedRound && sharedRound.status === "active")) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const data = await sharedRoundFetch(`get-round.php?id=${sharedRound.id}`, authTokenRef.current);
+        if (!cancelled) setSharedRound(data);
+      } catch {
+        // transient network hiccups shouldn't nuke local scoring state — just skip this tick
+      }
+    };
+    const id = setInterval(poll, 7000);
+    return () => { cancelled = true; clearInterval(id); };
+  }, [step, sharedRound?.id, sharedRound?.status]);
+
+  // push just-completed hole data for "me" only — each device writes only its own row
+  // (see update-round.php: scoped by caller's own user_id, so cross-player write races
+  // can't happen by construction).
+  function pushSharedHole() {
+    if (!sharedRound || sharedRound.status !== "active" || !mePlayerId) return;
+    const holes = {};
+    course.holes.forEach((h) => {
+      const cell = scores[mePlayerId]?.[h.number];
+      if (cell && cell.gross !== undefined && cell.gross !== "") {
+        holes[h.number] = { gross: cell.gross, net: null, putts: cell.putts ?? null };
+      }
+    });
+    sharedRoundFetch("update-round.php", authTokenRef.current, { id: sharedRound.id, holes })
+      .then((data) => setSharedRound(data))
+      .catch(() => {});
+  }
 
   function togglePlayer(id) {
     if (selected.includes(id)) {
@@ -5121,6 +5241,19 @@ function PlayTab({ courses, players, setPlayers, rounds, setRounds, distanceUnit
 
   function beginRound() {
     if (!course) return;
+    if (sharedRound) {
+      // a shared round only scores "me" on this device — everyone else scores themselves on
+      // their own device and their data arrives via polling, not via this local `selected` list.
+      if (!mePlayerId) {
+        setSharedRoundError('Set your "me" player (Settings) before starting a shared round.');
+        return;
+      }
+      setSelected([mePlayerId]);
+      setScores({ [mePlayerId]: {} });
+      setActiveIdx(0);
+      setStep("scoring");
+      return;
+    }
     if (format === "stroke") {
       const init = {};
       selected.forEach((pid) => { init[pid] = {}; });
@@ -5400,6 +5533,7 @@ function PlayTab({ courses, players, setPlayers, rounds, setRounds, distanceUnit
     setStep("setup");
     saveKey(ACTIVE_ROUND_KEY, null);
     setResumedNotice(false);
+    clearSharedRound();
   }
 
   function playerHandicapIndex(pid) {
@@ -5453,6 +5587,25 @@ function PlayTab({ courses, players, setPlayers, rounds, setRounds, distanceUnit
     });
 
     const newRound = { id: uid(), format: "stroke", date, courseId: course.id, courseName: course.name, par, playerIds: [...selected], scores: roundScores };
+
+    // if this was a shared round, fold the other players' latest known data into the saved
+    // round as a read-only extra field — "me" is already represented normally above via
+    // playerIds/scores, so this only needs everyone else. The shared round itself is marked
+    // finished on the server (best-effort — a failed call here just leaves it to time out /
+    // be cleaned up later; it doesn't block saving the round locally).
+    if (sharedRound) {
+      const others = (sharedRound.players || []).filter((p) => p.userId !== myUserId);
+      if (others.length) {
+        newRound.sharedPlayers = others.map((p) => {
+          let gross = 0;
+          const holes = p.holes || {};
+          Object.values(holes).forEach((cell) => { gross += Number(cell?.gross) || 0; });
+          return { displayName: p.displayName, holes, gross };
+        });
+      }
+      sharedRoundFetch("finish-round.php", authTokenRef.current, { id: sharedRound.id }).catch(() => {});
+    }
+
     setRounds([newRound, ...rounds]);
     setPlayers(updatedPlayers);
     resetAll();
@@ -5505,6 +5658,7 @@ function PlayTab({ courses, players, setPlayers, rounds, setRounds, distanceUnit
     setStartHole(1); setActiveIdx(0);
     saveKey(ACTIVE_ROUND_KEY, null);
     setResumedNotice(false);
+    clearSharedRound();
   }
 
   if (courses.length === 0) return <div style={emptyStyle}>Add a course in the Courses tab before starting a round.</div>;
@@ -5528,6 +5682,51 @@ function PlayTab({ courses, players, setPlayers, rounds, setRounds, distanceUnit
           {format === "betterball" ? "Works as a two-ball (you and a partner sharing one team score) or a four-ball (two teams of two)." : "One to four players, each scored individually."}
         </div>
 
+        {format === "stroke" && (
+          <div style={{ ...cardStyle, marginBottom: 16 }}>
+            <div style={{ fontFamily: sans, fontSize: 11, textTransform: "uppercase", letterSpacing: "0.05em", color: C.turf, marginBottom: 8 }}>
+              Shared round (beta)
+            </div>
+            {!sharedRound ? (
+              <>
+                <div style={{ fontFamily: sans, fontSize: 12, color: C.turf, marginBottom: 10 }}>
+                  Play with others, each marking their own scores on their own device. Scores sync every few seconds.
+                </div>
+                <div style={{ display: "flex", gap: 8, marginBottom: 8 }}>
+                  <button style={btnGhost} disabled={sharedRoundBusy || !course} onClick={createSharedRound}>
+                    {sharedRoundBusy ? "Starting…" : "Start a shared round"}
+                  </button>
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <input
+                    style={{ ...inputStyle, flex: 1, textTransform: "uppercase" }}
+                    placeholder="Join code"
+                    value={joinCodeInput}
+                    onChange={(e) => setJoinCodeInput(e.target.value)}
+                    maxLength={6}
+                  />
+                  <button style={btnGhost} disabled={sharedRoundBusy || !joinCodeInput.trim()} onClick={joinSharedRound}>
+                    {sharedRoundBusy ? "Joining…" : "Join"}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div style={{ fontFamily: sans, fontSize: 13, color: C.ink, marginBottom: 6 }}>
+                  Join code: <span style={{ fontFamily: mono, fontWeight: 700, letterSpacing: "0.1em" }}>{sharedRound.joinCode}</span>
+                </div>
+                <div style={{ fontFamily: sans, fontSize: 12, color: C.turf, marginBottom: 10 }}>
+                  Players: {(sharedRound.players || []).map((p) => p.displayName).join(", ") || "—"}
+                </div>
+                <button style={btnGhost} onClick={clearSharedRound}>Leave this shared round</button>
+              </>
+            )}
+            {sharedRoundError && (
+              <div style={{ fontFamily: sans, fontSize: 12, color: C.flag, marginTop: 8 }}>{sharedRoundError}</div>
+            )}
+          </div>
+        )}
+
         {course && course.holes.some((h) => h.number === 10) && (
           <>
             <div style={{ fontFamily: sans, fontSize: 11, textTransform: "uppercase", letterSpacing: "0.05em", color: C.turf, margin: "14px 0 8px" }}>Starting hole</div>
@@ -5547,6 +5746,12 @@ function PlayTab({ courses, players, setPlayers, rounds, setRounds, distanceUnit
           When on, the live distance to the green also shows an elevation-adjusted "plays as" yardage — e.g. "150y (plays 156y)" for an uphill green — using terrain elevation at your position and the green.
         </div>
 
+        {sharedRound ? (
+          <div style={{ fontFamily: sans, fontSize: 12, color: C.turf, marginBottom: 16 }}>
+            You're scoring only your own round — everyone else in this shared round marks their own scores on their own device.
+          </div>
+        ) : (
+        <>
         <div style={{ fontFamily: sans, fontSize: 11, textTransform: "uppercase", letterSpacing: "0.05em", color: C.turf, margin: "14px 0 8px" }}>
           Select {format === "betterball" ? "2 or 4" : "up to 4"} players
         </div>
@@ -5614,7 +5819,9 @@ function PlayTab({ courses, players, setPlayers, rounds, setRounds, distanceUnit
         {selected.length === 0 && (
           <div style={{ fontFamily: sans, fontSize: 12, color: C.flag, marginBottom: 10 }}>Select at least one player above to start.</div>
         )}
-        <button style={btnPrimary} disabled={selected.length === 0 || !teamsReady} onClick={beginRound}>Start round →</button>
+        </>
+        )}
+        <button style={btnPrimary} disabled={sharedRound ? !mePlayerId : (selected.length === 0 || !teamsReady)} onClick={beginRound}>Start round →</button>
       </div>
     );
   }
@@ -5714,7 +5921,7 @@ function PlayTab({ courses, players, setPlayers, rounds, setRounds, distanceUnit
             onScoreField={setScoreField}
             onMarkDrive={markDriveForStroke}
             onMarkNextShot={markNextShotForStroke}
-            onNext={() => setActiveIdx((i) => Math.min(i + 1, totalHoles))}
+            onNext={() => { if (sharedRound) pushSharedHole(); setActiveIdx((i) => Math.min(i + 1, totalHoles)); }}
             alertPid={shotDetector.fired && myPending && !driveModal ? mePlayerId : null}
             alertIsDrive={myPending?.isDrive}
           />
@@ -6461,6 +6668,22 @@ function RoundDetailStroke({ round, players, course, courseHoles, distanceUnit }
           </div>
         );
       })}
+
+      {/* Remote players from a shared round (v1, stroke play only) — read-only, gross scores
+          only. No net/handicap column here: this device has no reliable handicap data for
+          someone else's account, so showing one would just be a guess dressed up as a number. */}
+      {round.sharedPlayers && round.sharedPlayers.length > 0 && round.sharedPlayers.map((sp, i) => (
+        <div key={`shared-${i}`} style={{ border: `1px solid ${C.line}`, borderRadius: 8, padding: 12, minWidth: 0, background: C.paper2 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 10, marginBottom: 10 }}>
+            <div style={{ fontFamily: serif, fontSize: 15, color: C.fairway }}>{sp.displayName} <span style={{ fontFamily: sans, fontSize: 10.5, color: C.turf, fontWeight: 400 }}>(shared round)</span></div>
+            {sp.gross != null && (
+              <div style={{ fontFamily: serif, fontSize: 17, fontWeight: 700, color: C.ink }}>{sp.gross}</div>
+            )}
+          </div>
+          <CompactScorecard courseHoles={courseHoles} holesData={sp.holes || {}} />
+        </div>
+      ))}
+
       {statsFor && (
         <StrokeRoundStatsModal
           round={round}
@@ -7455,7 +7678,7 @@ export default function App() {
         )}
       </div>
       <div style={{ maxWidth: 960, margin: "0 auto", padding: "22px 20px 60px" }}>
-        {tab === "play" && <PlayTab courses={courses} players={players} setPlayers={setPlayers} rounds={rounds} setRounds={setRounds} distanceUnit={distanceUnit} mePlayerId={mePlayerId} voiceWakeWord={voiceWakeWord} onActiveRoundChange={setActiveRound} />}
+        {tab === "play" && <PlayTab courses={courses} players={players} setPlayers={setPlayers} rounds={rounds} setRounds={setRounds} distanceUnit={distanceUnit} mePlayerId={mePlayerId} voiceWakeWord={voiceWakeWord} onActiveRoundChange={setActiveRound} authTokenRef={authTokenRef} myUserId={authUser?.id} />}
         {tab === "courses" && <CoursesTab key={cacheVersion} courses={courses} setCourses={setCourses} location={location} requestLocation={requestLocation} distanceUnit={distanceUnit} />}
         {tab === "players" && <PlayersTab players={players} setPlayers={setPlayers} distanceUnit={distanceUnit} mePlayerId={mePlayerId} setMePlayerId={setMePlayerId} voiceWakeWord={voiceWakeWord} setVoiceWakeWord={setVoiceWakeWord} />}
         {tab === "history" && <HistoryTab rounds={rounds} players={players} courses={courses} distanceUnit={distanceUnit} />}
