@@ -2266,15 +2266,25 @@ function GreenViewModal({ hole, fromLat, fromLon, distanceUnit, onClose }) {
 
   return (
     <div style={{ position: "fixed", inset: 0, background: "rgba(20,20,16,0.55)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 14 }}>
-      <div style={{ background: C.paper, borderRadius: 10, padding: 16, width: "100%", maxWidth: 480, maxHeight: "92vh", overflow: "auto" }}>
-        <div style={{ fontFamily: serif, fontSize: 16, color: C.fairway, marginBottom: 4 }}>Hole {hole.number} — green view</div>
-        <div style={{ fontFamily: sans, fontSize: 12, color: C.turf, marginBottom: 10 }}>
-          {bearing != null
-            ? "Rotated to your current line of attack — the direction straight up is the direction you're facing the green from."
-            : "No position to line up from yet — showing the green north-up."}
-          {!hasPolygon && " No mapped green outline for this hole — showing a fixed close-up instead."}
-        </div>
-        <div style={{ height: 320, borderRadius: 6, overflow: "hidden", border: `1px solid ${C.line}`, position: "relative" }}>
+      {/* 16 Dec — dropped the explanatory caption text and the full-width bottom Close button
+         (per the user's explicit request to maximize the actual map area) in favor of a small
+         corner ✕, and switched from an auto-height card to the same "fill most of the viewport,
+         flex column" layout HoleViewModal already uses (5 Nov) — more vertical room for the map
+         means less pinch-zooming needed to make out bunker/green detail. */}
+      <div style={{ background: C.paper, borderRadius: 10, padding: 16, width: "100%", maxWidth: 480, height: "92vh", maxHeight: "92vh", display: "flex", flexDirection: "column", overflow: "hidden", position: "relative" }}>
+        <button
+          onClick={onClose}
+          aria-label="Close"
+          style={{
+            position: "absolute", top: 10, right: 10, zIndex: 10, width: 30, height: 30, borderRadius: "50%",
+            border: "none", background: "rgba(20,20,16,0.55)", color: C.white, fontSize: 16, lineHeight: "30px",
+            textAlign: "center", cursor: "pointer", padding: 0,
+          }}
+        >
+          ✕
+        </button>
+        <div style={{ fontFamily: serif, fontSize: 16, color: C.fairway, marginBottom: 10, flexShrink: 0, paddingRight: 36 }}>Hole {hole.number} — green view</div>
+        <div style={{ flex: 1, minHeight: 0, borderRadius: 6, overflow: "hidden", border: `1px solid ${C.line}`, position: "relative" }}>
           {bearing != null && (
             <div style={{ position: "absolute", top: 6, left: "50%", transform: "translateX(-50%)", zIndex: 500, fontSize: 18, color: C.white, textShadow: "0 1px 3px rgba(0,0,0,0.6)", pointerEvents: "none" }}>⬆</div>
           )}
@@ -2295,13 +2305,10 @@ function GreenViewModal({ hole, fromLat, fromLon, distanceUnit, onClose }) {
           </RotatedSurveyMap>
         </div>
         {distanceToGreen != null && (
-          <div style={{ fontFamily: mono, fontSize: 14, color: C.ink, margin: "10px 0" }}>
+          <div style={{ fontFamily: mono, fontSize: 14, color: C.ink, marginTop: 10, flexShrink: 0 }}>
             Distance to green centre: <b>{Math.round(displayDistance(distanceToGreen, distanceUnit))} {unitLabel}</b>
           </div>
         )}
-        <div style={{ display: "flex", justifyContent: "flex-end" }}>
-          <button style={btnPrimary} onClick={onClose}>Close</button>
-        </div>
       </div>
     </div>
   );
@@ -2545,7 +2552,6 @@ function HoleViewModal({ hole, fromLat, fromLon, distanceUnit, onClose }) {
      (see selectedHazardDistance above), replacing the old always-on bunkerDistances/
      hazardDistances arrays computed for every mapped shape. */
   const selectedDist = selectedHazardDistance(selectedHazard, holeForDisplay, anchorLat, anchorLon);
-  const hasAnyHazards = (hole.bunkers || []).length > 0 || (hole.hazards || []).length > 0;
 
   if (!bounds && !singlePoint) {
     return (
@@ -2567,8 +2573,23 @@ function HoleViewModal({ hole, fromLat, fromLon, distanceUnit, onClose }) {
          fitBounds already picks the highest zoom that fits the given bounds in whatever pixel box
          it's given, so handing it a near-full-height box (flex: 1 below, instead of a fixed 340px)
          is what actually buys the bigger/more-zoomed-in view — no bounds-fitting math to change. */}
-      <div style={{ background: C.paper, borderRadius: 10, padding: 16, width: "100%", maxWidth: 480, height: "92vh", maxHeight: "92vh", display: "flex", flexDirection: "column", overflow: "hidden" }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 4, flexShrink: 0 }}>
+      {/* 16 Dec — dropped the explanatory caption text, the tap-a-bunker hint line, and the
+         full-width bottom Close button (per the user's explicit request to maximize the actual
+         map area — the on-map distance pills already say what the numbers mean, so the hint text
+         was redundant) in favor of a small corner ✕, matching the same change on GreenViewModal. */}
+      <div style={{ background: C.paper, borderRadius: 10, padding: 16, width: "100%", maxWidth: 480, height: "92vh", maxHeight: "92vh", display: "flex", flexDirection: "column", overflow: "hidden", position: "relative" }}>
+        <button
+          onClick={onClose}
+          aria-label="Close"
+          style={{
+            position: "absolute", top: 10, right: 10, zIndex: 10, width: 30, height: 30, borderRadius: "50%",
+            border: "none", background: "rgba(20,20,16,0.55)", color: C.white, fontSize: 16, lineHeight: "30px",
+            textAlign: "center", cursor: "pointer", padding: 0,
+          }}
+        >
+          ✕
+        </button>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 10, flexShrink: 0, paddingRight: 36 }}>
           <div style={{ fontFamily: serif, fontSize: 16, color: C.fairway }}>Hole {hole.number} — hole view</div>
           {/* 5 Nov — Satellite/Diagram toggle: the vector diagram draws fairway/green/bunker/
              hazard shapes as flat shapes instead of loading map tiles, like a yardage-book page
@@ -2589,12 +2610,6 @@ function HoleViewModal({ hole, fromLat, fromLon, distanceUnit, onClose }) {
               </button>
             ))}
           </div>
-        </div>
-        <div style={{ fontFamily: sans, fontSize: 12, color: C.turf, marginBottom: 10, flexShrink: 0 }}>
-          {bearing != null
-            ? "Fixed orientation, not your live position — tee at the bottom, green at the top. Doesn't rotate as you move."
-            : "No tee-to-green line to orient from yet — showing the hole north-up."}
-          {" "}Survey the whole hole, bunkers and all, before you've marked a shot.
         </div>
         <div style={{ flex: 1, minHeight: 0, borderRadius: 6, overflow: "hidden", border: `1px solid ${C.line}`, position: "relative" }}>
           {bearing != null && (
@@ -2655,21 +2670,11 @@ function HoleViewModal({ hole, fromLat, fromLon, distanceUnit, onClose }) {
             </RotatedSurveyMap>
           )}
         </div>
-        {hasAnyHazards && (
-          <div style={{ fontFamily: sans, fontSize: 11, color: C.turf, marginTop: 6, flexShrink: 0 }}>
-            {selectedDist
-              ? `⛳ Front/back carry distance to this ${selectedDist.kind === "bunker" ? "bunker" : "hazard"} from ${fromLat != null ? "where you are now" : "the tee"} — tap it again to hide.`
-              : "⛳ Tap a bunker or hazard to see its front/back carry distance."}
-          </div>
-        )}
         {distanceToGreen != null && (
-          <div style={{ fontFamily: mono, fontSize: 14, color: C.ink, margin: "10px 0", flexShrink: 0 }}>
+          <div style={{ fontFamily: mono, fontSize: 14, color: C.ink, marginTop: 10, flexShrink: 0 }}>
             Distance to green centre: <b>{Math.round(displayDistance(distanceToGreen, distanceUnit))} {unitLabel}</b>
           </div>
         )}
-        <div style={{ display: "flex", justifyContent: "flex-end", flexShrink: 0 }}>
-          <button style={btnPrimary} onClick={onClose}>Close</button>
-        </div>
       </div>
     </div>
   );
