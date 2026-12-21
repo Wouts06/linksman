@@ -232,6 +232,20 @@ async function syncWithServer(token) {
   }
 }
 
+/* 21 Dec -- "sync diagnostics" (AccountModal). A read-only GET of the server's own current copy
+   of this account's data, with NO local writes of any kind — deliberately separate from
+   syncWithServer above, which always writes what it reads. Added after multiple rounds of
+   client-side fixes (pending-sync outbox, localStorage quota eviction) still didn't resolve a
+   user report of courses/rounds reverting, to turn an invisible "what actually happened" question
+   into something directly inspectable: lets AccountModal show "what's on this device" next to
+   "what the server has" side by side, so the next time this happens there's real evidence
+   (does the server already have the missing data? does it not?) instead of another guess. */
+async function fetchServerSnapshot(token) {
+  const res = await fetch(`${API_BASE}/data.php`, { headers: { Authorization: `Bearer ${token}` } });
+  if (!res.ok) throw new Error(`Server responded ${res.status}`);
+  return res.json();
+}
+
 /* Fire-and-forget push of one changed key to the server — called from the setCourses/
    setPlayers/etc. wrappers in App() right after they save to localStorage as usual. Marks the
    key as pending in the outbox BEFORE attempting the send (so a crash/kill mid-request still
@@ -7503,12 +7517,35 @@ function ResetPasswordScreen({ token, onDone }) {
    settings at all. Both grew out of a real request after offline-import troubleshooting made it
    obvious there was no safe way to do either (the only prior option was clearing the browser's
    entire site data, which would have wiped round history too). */
-function AccountModal({ user, onClose, onLogout, onExportRounds, onClearCourseCache }) {
+function AccountModal({ user, onClose, onLogout, onExportRounds, onClearCourseCache, courses, authTokenRef }) {
   const [cacheClearedAt, setCacheClearedAt] = useState(null);
   function handleClearCache() {
     onClearCourseCache();
     setCacheClearedAt(Date.now());
   }
+
+  /* 21 Dec -- "sync diagnostics": read-only, local-only until the button below is pressed.
+     Shows what THIS device currently has locally (from the courses prop + the pending-sync
+     outbox) next to, on demand, what the server itself reports — see fetchServerSnapshot. */
+  const [pending, setPending] = useState(() => loadKey(PENDING_SYNC_KEY, {}));
+  const [serverState, setServerState] = useState({ status: "idle" }); // idle | loading | ok | error
+  async function handleCheckServer() {
+    const token = authTokenRef?.current;
+    if (!token) { setServerState({ status: "error", message: "Not logged in." }); return; }
+    setServerState({ status: "loading" });
+    setPending(loadKey(PENDING_SYNC_KEY, {})); // refresh local pending view at the same time
+    try {
+      const data = await fetchServerSnapshot(token);
+      setServerState({ status: "ok", data });
+    } catch (e) {
+      setServerState({ status: "error", message: e?.message || "Request failed." });
+    }
+  }
+  const localCourseNames = (courses || []).map((c) => c?.name || "(unnamed)");
+  const pendingKeys = Object.keys(pending || {});
+  const serverCourses = serverState.status === "ok" ? (serverState.data?.courses || []) : null;
+  const serverCourseNames = Array.isArray(serverCourses) ? serverCourses.map((c) => c?.name || "(unnamed)") : [];
+
   return (
     <div style={{ position: "fixed", inset: 0, background: "rgba(20,20,16,0.55)", zIndex: 1100, display: "flex", alignItems: "center", justifyContent: "center", padding: 14 }} onClick={onClose}>
       <div style={{ background: C.paper, borderRadius: 10, padding: 20, width: "100%", maxWidth: 300 }} onClick={(e) => e.stopPropagation()}>
@@ -7526,6 +7563,31 @@ function AccountModal({ user, onClose, onLogout, onExportRounds, onClearCourseCa
           {cacheClearedAt
             ? "✓ Cleared — course lookups will re-check OpenStreetMap next time, just like the first time you ever looked each one up. Your rounds, players and saved courses are untouched."
             : "Forces every course to re-check OpenStreetMap next time it's opened, instead of using a saved local copy — useful after you've edited something on OSM yourself. Doesn't touch your rounds, players, or saved courses."}
+        </div>
+
+        <div style={{ fontFamily: sans, fontSize: 11, color: C.turf, textTransform: "uppercase", letterSpacing: 0.4, marginBottom: 6, marginTop: 4 }}>Sync diagnostics</div>
+        <div style={{ fontFamily: sans, fontSize: 12, color: C.fairway, marginBottom: 4 }}>
+          On this device: <b>{localCourseNames.length}</b> course{localCourseNames.length === 1 ? "" : "s"}
+          {localCourseNames.length > 0 ? ` (${localCourseNames.join(", ")})` : ""}
+        </div>
+        <div style={{ fontFamily: sans, fontSize: 12, color: C.fairway, marginBottom: 10 }}>
+          Waiting to sync: {pendingKeys.length === 0 ? "nothing — fully synced" : pendingKeys.join(", ")}
+        </div>
+        <button style={{ ...btnGhost, width: "100%", boxSizing: "border-box" }} onClick={handleCheckServer} disabled={serverState.status === "loading"}>
+          {serverState.status === "loading" ? "Checking…" : "🔄 Check server copy now"}
+        </button>
+        <div style={{ fontFamily: sans, fontSize: 11, color: C.turf, marginTop: 6, marginBottom: 16 }}>
+          {serverState.status === "idle" && "Fetches what the server has for this account right now — doesn't change anything on this device or the server."}
+          {serverState.status === "error" && `✗ ${serverState.message}`}
+          {serverState.status === "ok" && (
+            <>
+              On the server: <b>{serverCourseNames.length}</b> course{serverCourseNames.length === 1 ? "" : "s"}
+              {serverCourseNames.length > 0 ? ` (${serverCourseNames.join(", ")})` : ""}.
+              {" "}{serverCourseNames.length === localCourseNames.length && serverCourseNames.every((n, i) => localCourseNames.includes(n))
+                ? "Matches this device."
+                : "⚠ Does not match this device — see counts/names above."}
+            </>
+          )}
         </div>
 
         <button style={{ ...btnGhost, width: "100%", boxSizing: "border-box", borderColor: C.flag, color: C.flag }} onClick={onLogout}>Log out</button>
@@ -7844,7 +7906,7 @@ export default function App() {
         {tab === "history" && <HistoryTab rounds={rounds} players={players} courses={courses} distanceUnit={distanceUnit} />}
       </div>
       {accountOpen && (
-        <AccountModal user={authUser} onClose={() => setAccountOpen(false)} onLogout={logout} onExportRounds={exportRoundData} onClearCourseCache={clearCourseCache} />
+        <AccountModal user={authUser} onClose={() => setAccountOpen(false)} onLogout={logout} onExportRounds={exportRoundData} onClearCourseCache={clearCourseCache} courses={courses} authTokenRef={authTokenRef} />
       )}
     </div>
   );
