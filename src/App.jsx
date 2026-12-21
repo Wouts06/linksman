@@ -7517,7 +7517,7 @@ function ResetPasswordScreen({ token, onDone }) {
    settings at all. Both grew out of a real request after offline-import troubleshooting made it
    obvious there was no safe way to do either (the only prior option was clearing the browser's
    entire site data, which would have wiped round history too). */
-function AccountModal({ user, onClose, onLogout, onExportRounds, onClearCourseCache, courses, authTokenRef }) {
+function AccountModal({ user, onClose, onLogout, onExportRounds, onClearCourseCache, courses, authTokenRef, onPullFromServer }) {
   const [cacheClearedAt, setCacheClearedAt] = useState(null);
   function handleClearCache() {
     onClearCourseCache();
@@ -7545,6 +7545,28 @@ function AccountModal({ user, onClose, onLogout, onExportRounds, onClearCourseCa
   const pendingKeys = Object.keys(pending || {});
   const serverCourses = serverState.status === "ok" ? (serverState.data?.courses || []) : null;
   const serverCourseNames = Array.isArray(serverCourses) ? serverCourses.map((c) => c?.name || "(unnamed)") : [];
+
+  /* 21 Dec -- a real, WRITING pull, as opposed to handleCheckServer above (read-only). Added after
+     both of the app's existing automatic triggers (the cold-mount sync, and the visibilitychange
+     resync added the same day) failed to actually restore a course the server confirmed it has —
+     needed a way to test syncWithServer's own pull logic directly, on demand, independent of
+     whether either lifecycle event was even firing as expected on this phone/browser. Doubles as a
+     real manual recovery option for the user regardless of what the root cause turns out to be. */
+  const [pullState, setPullState] = useState({ status: "idle" }); // idle | loading | ok | mismatch | error
+  async function handlePullNow() {
+    setPullState({ status: "loading" });
+    const result = await onPullFromServer();
+    if (result.ok) {
+      setPending(loadKey(PENDING_SYNC_KEY, {}));
+      setPullState({ status: "ok", at: Date.now() });
+    } else if (result.notLoggedIn) {
+      setPullState({ status: "error", message: "Not logged in." });
+    } else if (result.status === 401) {
+      setPullState({ status: "error", message: "Session expired — logged out." });
+    } else {
+      setPullState({ status: "error", message: "Couldn't reach the server — check your connection and try again." });
+    }
+  }
 
   return (
     <div style={{ position: "fixed", inset: 0, background: "rgba(20,20,16,0.55)", zIndex: 1100, display: "flex", alignItems: "center", justifyContent: "center", padding: 14 }} onClick={onClose}>
@@ -7588,6 +7610,15 @@ function AccountModal({ user, onClose, onLogout, onExportRounds, onClearCourseCa
                 : "⚠ Does not match this device — see counts/names above."}
             </>
           )}
+        </div>
+
+        <button style={{ ...btnGhost, width: "100%", boxSizing: "border-box" }} onClick={handlePullNow} disabled={pullState.status === "loading"}>
+          {pullState.status === "loading" ? "Pulling…" : "⬇ Pull from server now"}
+        </button>
+        <div style={{ fontFamily: sans, fontSize: 11, color: C.turf, marginTop: 6, marginBottom: 16 }}>
+          {pullState.status === "idle" && "Actually overwrites this device's courses/players/rounds/settings from the server (same rule as a normal sync — only for anything not still waiting to send its own change up). Use this if \"Check server copy now\" above shows a mismatch."}
+          {pullState.status === "error" && `✗ ${pullState.message}`}
+          {pullState.status === "ok" && "✓ Pulled. Counts above (\"On this device\") now reflect what just came down from the server."}
         </div>
 
         <button style={{ ...btnGhost, width: "100%", boxSizing: "border-box", borderColor: C.flag, color: C.flag }} onClick={onLogout}>Log out</button>
@@ -7690,34 +7721,45 @@ export default function App() {
      nothing of its own still pending — self-heals within moments of picking the phone back up,
      instead of requiring a manual force-quit-and-reopen. Throttled to at most once every 15s so
      rapidly flipping between apps doesn't hammer the server with redundant requests. */
+  /* Shared by the visibility-resync effect below AND the diagnostics panel's manual "Pull from
+     server now" button (added 21 Dec after the automatic triggers — cold reload, then
+     visibilitychange — both failed to actually restore a course the server confirmed it has,
+     which needed a way to test the PULL logic itself directly, independent of whichever app-
+     lifecycle event was supposed to trigger it, and which doubles as a real manual recovery
+     option for the user if those events turn out to be unreliable on their phone/browser).
+     Returns the syncWithServer result so a caller (like the button) can show success/failure. */
+  const pullFromServer = useCallback(async () => {
+    const token = authTokenRef.current;
+    if (!token) return { ok: false, notLoggedIn: true };
+    const result = await syncWithServer(token);
+    if (result.ok) {
+      setCoursesState(loadKey("golf:courses", []));
+      setPlayersState(loadKey("golf:players", []));
+      setRoundsState(loadKey("golf:rounds", []));
+      const settings = loadKey("golf:settings", { distanceUnit: "yd", voiceWakeWord: "" });
+      setDistanceUnitState(settings?.distanceUnit === "m" ? "m" : "yd");
+      setVoiceWakeWordState(typeof settings?.voiceWakeWord === "string" ? settings.voiceWakeWord : "");
+      setMePlayerIdState(loadKey("golf:mePlayerId", null));
+    } else if (result.status === 401) {
+      authTokenRef.current = null;
+      saveKey("golf:authToken", null);
+      saveKey("golf:authUser", null);
+      setAuthUserState(null);
+    }
+    // any other failure (offline / server unreachable) -- leave everything exactly as it is,
+    // same reasoning as the mount effect: nothing more to do until connectivity returns.
+    return result;
+  }, []);
+
   const lastVisibilitySyncRef = useRef(0);
   useEffect(() => {
     function onVisibilityChange() {
       if (document.visibilityState !== "visible") return;
-      const token = authTokenRef.current;
-      if (!token) return;
+      if (!authTokenRef.current) return;
       const now = Date.now();
       if (now - lastVisibilitySyncRef.current < 15000) return;
       lastVisibilitySyncRef.current = now;
-      (async () => {
-        const result = await syncWithServer(token);
-        if (result.ok) {
-          setCoursesState(loadKey("golf:courses", []));
-          setPlayersState(loadKey("golf:players", []));
-          setRoundsState(loadKey("golf:rounds", []));
-          const settings = loadKey("golf:settings", { distanceUnit: "yd", voiceWakeWord: "" });
-          setDistanceUnitState(settings?.distanceUnit === "m" ? "m" : "yd");
-          setVoiceWakeWordState(typeof settings?.voiceWakeWord === "string" ? settings.voiceWakeWord : "");
-          setMePlayerIdState(loadKey("golf:mePlayerId", null));
-        } else if (result.status === 401) {
-          authTokenRef.current = null;
-          saveKey("golf:authToken", null);
-          saveKey("golf:authUser", null);
-          setAuthUserState(null);
-        }
-        // any other failure (offline / server unreachable) -- leave everything exactly as it is,
-        // same reasoning as the mount effect: nothing more to do until connectivity returns.
-      })();
+      pullFromServer();
     }
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -7953,7 +7995,7 @@ export default function App() {
         {tab === "history" && <HistoryTab rounds={rounds} players={players} courses={courses} distanceUnit={distanceUnit} />}
       </div>
       {accountOpen && (
-        <AccountModal user={authUser} onClose={() => setAccountOpen(false)} onLogout={logout} onExportRounds={exportRoundData} onClearCourseCache={clearCourseCache} courses={courses} authTokenRef={authTokenRef} />
+        <AccountModal user={authUser} onClose={() => setAccountOpen(false)} onLogout={logout} onExportRounds={exportRoundData} onClearCourseCache={clearCourseCache} courses={courses} authTokenRef={authTokenRef} onPullFromServer={pullFromServer} />
       )}
     </div>
   );
