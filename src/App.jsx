@@ -7676,6 +7676,53 @@ export default function App() {
     })();
   }, []);
 
+  /* 21 Dec -- resync on resume, not just at cold mount. Found while investigating a real "sync
+     diagnostics" report (device showed 1 course, server showed 2, nothing pending): syncWithServer
+     above only ever ran once, right when this page's JS first loaded (this mount effect, or
+     handleAuthed on login) -- so if this device's local courses/players/rounds ever fell behind the
+     server's (the earlier quota-exhaustion bug, or just a push that happened from a different
+     moment/device), nothing ever pulled the server's correct, newer copy back down again unless the
+     user did a genuine cold reload. For an app opened via a home-screen icon, that's rare --
+     switching back to it from another app or the lock screen usually just resumes the same
+     already-running page (a "visibilitychange", not a reload), so a divergence could sit there
+     indefinitely with no way to notice short of opening this exact diagnostics panel. This effect
+     re-runs syncWithServer every time the app is foregrounded again, so a stale local copy — with
+     nothing of its own still pending — self-heals within moments of picking the phone back up,
+     instead of requiring a manual force-quit-and-reopen. Throttled to at most once every 15s so
+     rapidly flipping between apps doesn't hammer the server with redundant requests. */
+  const lastVisibilitySyncRef = useRef(0);
+  useEffect(() => {
+    function onVisibilityChange() {
+      if (document.visibilityState !== "visible") return;
+      const token = authTokenRef.current;
+      if (!token) return;
+      const now = Date.now();
+      if (now - lastVisibilitySyncRef.current < 15000) return;
+      lastVisibilitySyncRef.current = now;
+      (async () => {
+        const result = await syncWithServer(token);
+        if (result.ok) {
+          setCoursesState(loadKey("golf:courses", []));
+          setPlayersState(loadKey("golf:players", []));
+          setRoundsState(loadKey("golf:rounds", []));
+          const settings = loadKey("golf:settings", { distanceUnit: "yd", voiceWakeWord: "" });
+          setDistanceUnitState(settings?.distanceUnit === "m" ? "m" : "yd");
+          setVoiceWakeWordState(typeof settings?.voiceWakeWord === "string" ? settings.voiceWakeWord : "");
+          setMePlayerIdState(loadKey("golf:mePlayerId", null));
+        } else if (result.status === 401) {
+          authTokenRef.current = null;
+          saveKey("golf:authToken", null);
+          saveKey("golf:authUser", null);
+          setAuthUserState(null);
+        }
+        // any other failure (offline / server unreachable) -- leave everything exactly as it is,
+        // same reasoning as the mount effect: nothing more to do until connectivity returns.
+      })();
+    }
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
   /* handed to AuthGate as onAuthed, and reused for the same job when someone logs in
      from an already-open session isn't possible (AuthGate only renders when logged
      out) — so this is the one and only place a token gets adopted after login/register. */
