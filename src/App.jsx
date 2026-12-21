@@ -71,11 +71,39 @@ function loadKey(key, fallback) {
     return fallback;
   }
 }
+/* 21 Dec -- a second real data-loss bug, found after the pending-sync-outbox fix: this write can
+   fail with QuotaExceededError (the browser's ~5-10MB per-origin localStorage cap), and that
+   failure used to be swallowed entirely -- the caller (e.g. setCourses) still updated React state
+   in memory, so the save LOOKED like it worked for the rest of that session, but nothing actually
+   landed in localStorage. On the next app open, loadKey("golf:courses", ...) read the last value
+   that DID persist -- silently missing whatever was added right before the quota was hit, exactly
+   matching the user's report (an older course stayed, the newest one vanished). The real quota
+   hog here is golf:osmHoleCache (see saveOSMCache below): it caches full hole/bunker/hazard/
+   fairway/green-polygon geometry for every course ever looked up, with no cap, so it grows without
+   bound while golf:courses/rounds/players stay small -- over weeks of use it can crowd out the
+   quota entirely. Since that cache is pure, always-refetchable convenience data (unlike courses/
+   rounds/players, which are irreplaceable), it's the one safe thing to clear to make room: on a
+   failed write for any OTHER key, try dropping it and retrying once before giving up. Returns
+   whether the value actually made it into localStorage, so a caller that truly cares can notice. */
 function saveKey(key, value) {
+  const payload = JSON.stringify(value);
   try {
-    localStorage.setItem(key, JSON.stringify(value));
+    localStorage.setItem(key, payload);
+    return true;
   } catch (e) {
+    if (key !== "golf:osmHoleCache") {
+      try {
+        localStorage.removeItem("golf:osmHoleCache");
+        localStorage.setItem(key, payload);
+        console.warn("localStorage was full — cleared the course-lookup cache (golf:osmHoleCache) to make room for", key);
+        return true;
+      } catch (e2) {
+        console.error("save failed even after clearing golf:osmHoleCache", key, e2);
+        return false;
+      }
+    }
     console.error("save failed", key, e);
+    return false;
   }
 }
 
@@ -668,7 +696,22 @@ function osmCacheKey(candidate) {
   return candidate.osmType && candidate.osmId != null ? `${candidate.osmType}:${candidate.osmId}` : `latlon:${candidate.lat},${candidate.lon}`;
 }
 function loadOSMCache() { return loadKey("golf:osmHoleCache", {}); }
-function saveOSMCache(cache) { saveKey("golf:osmHoleCache", cache); }
+/* 21 Dec -- capped at the 60 most recently-cached entries. This cache has no natural size limit
+   (every course ever looked up stays in it forever, full hole/bunker/hazard/fairway/green
+   geometry and all) and was found to be the thing actually filling up localStorage's per-origin
+   quota over weeks of use, causing saveKey("golf:courses", ...) to fail silently and "lose" a
+   newly-added course (see saveKey's own comment for the full story). Evicting the oldest entries
+   here, proactively, on every write means a heavy user hits this cap long before they'd ever hit
+   the browser's real quota ceiling -- the saveKey fallback (drop this cache entirely and retry)
+   is now a last resort, not the normal path. */
+function saveOSMCache(cache) {
+  const entries = Object.entries(cache);
+  if (entries.length > 60) {
+    entries.sort((a, b) => (b[1]?.cachedAt || 0) - (a[1]?.cachedAt || 0));
+    cache = Object.fromEntries(entries.slice(0, 60));
+  }
+  saveKey("golf:osmHoleCache", cache);
+}
 
 /* OpenStreetMap: Nominatim for course search, Overpass for hole geometry/par/yardage.
    Both calls go through this app's own /api/* serverless functions (see api/osm-search.js and
@@ -1296,14 +1339,25 @@ function parseOSMHoleElements(data) {
      already-known green point (from the golf=hole way's own authored linestring, always reliable);
      otherwise it's rejected and the hole keeps its original line-endpoint green rather than being
      silently relocated by hundreds of metres. An explicit ref match is always trusted — there's no
-     guess involved. */
+     guess involved.
+     21 Dec fix: the sanity check originally compared the hole's known green point against `back`
+     (farthestVertexFrom -- the far edge of the candidate green, used for the "distance to back of
+     green" display). That systematically OVERSTATES the gap for a genuinely correct match on a
+     large/elongated green -- e.g. Stellenbosch's own hole 12 (a 478m par 5) kept its green rejected
+     even after the De Zalze mismatch was fixed, because the hole's own authored line ends nearer
+     the green's front than its surveyed back edge, pushing the farthest-vertex distance past 100m
+     even though the polygon was the right one. The sanity check now compares against `near`
+     (nearestVertexFrom) -- the closest point on the candidate to the hole's known point -- which
+     isn't skewed by how large or which way the green happens to be shaped; `back` is still what
+     gets stored as the display point once a match is trusted. */
   const GREEN_MATCH_SANITY_METERS = 100;
   for (const h of holes) {
     const entry = greenPolysByHole.get(h.number);
     if (!entry) { h.greenPolygon = null; continue; }
     if (h.teeLat != null) {
       const back = farthestVertexFrom(h.teeLat, h.teeLon, entry.geom);
-      const trusted = back && (entry.fromRef || haversineMeters(h.greenLat, h.greenLon, back.lat, back.lon) <= GREEN_MATCH_SANITY_METERS);
+      const near = nearestVertexFrom(h.greenLat, h.greenLon, entry.geom);
+      const trusted = back && near && (entry.fromRef || haversineMeters(h.greenLat, h.greenLon, near.lat, near.lon) <= GREEN_MATCH_SANITY_METERS);
       if (trusted) {
         h.greenPolygon = entry.geom;
         h.greenLat = back.lat; h.greenLon = back.lon;

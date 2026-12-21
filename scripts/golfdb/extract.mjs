@@ -333,13 +333,23 @@ async function run(inputPath, outputPath) {
     // own already-known green point (from the golf=hole way's own authored linestring); otherwise
     // it's rejected and the hole keeps its original line-endpoint green instead of being silently
     // relocated by hundreds of metres. An explicit ref match is always trusted.
+    // 21 Dec fix: comparing against `back` (farthestVertexFrom -- the far edge of the candidate
+    // green) systematically overstates the gap for a genuinely correct match on a large/elongated
+    // green -- confirmed in the wild: Stellenbosch's own hole 12 (a 478m par 5) kept its real green
+    // rejected even after the De Zalze cross-course mismatch was fixed, because the hole's own
+    // authored line ends nearer the green's front than its surveyed back edge, pushing the
+    // farthest-vertex distance past 100m even though the polygon was the right one. Now compares
+    // against `near` (nearestVertexFrom) instead -- the closest point on the candidate to the
+    // hole's known point, not skewed by the green's size/shape; `back` is still what gets stored
+    // as the display point once a match is trusted.
     const GREEN_MATCH_SANITY_METERS = 100;
     for (const h of holes) {
       const entry = greenByHole.get(h.number);
       if (!entry) continue;
       if (h.teeLat != null) {
         const back = farthestVertexFrom(h.teeLat, h.teeLon, entry.geometry);
-        const trusted = back && (entry.fromRef || haversineMeters(h.greenLat, h.greenLon, back.lat, back.lon) <= GREEN_MATCH_SANITY_METERS);
+        const near = nearestVertexFrom(h.greenLat, h.greenLon, entry.geometry);
+        const trusted = back && near && (entry.fromRef || haversineMeters(h.greenLat, h.greenLon, near.lat, near.lon) <= GREEN_MATCH_SANITY_METERS);
         if (trusted) {
           h.greenPolygon = entry.geometry;
           h.greenLat = back.lat; h.greenLon = back.lon;
