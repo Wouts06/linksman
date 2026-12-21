@@ -113,21 +113,74 @@ async function sharedRoundFetch(path, token, body) {
   return data;
 }
 
+/* 21 Dec — "pending sync" outbox, fixing a real data-loss bug: pushToServer below is
+   fire-and-forget, so a push that fails (e.g. no signal standing on the course) used to just
+   vanish — the local save was fine, but the NEXT time syncWithServer ran (every app open), its
+   old "server always wins" rule would pull down the server's stale copy and overwrite the local
+   change that had never actually made it up. Concretely: add a course at the course with no
+   signal -> push silently fails -> next app open downloads the server's course list (missing the
+   new course) and overwrites localStorage with it -> the course is gone from the device too, even
+   though it was never erased locally. This outbox tracks which SYNCED_KEYS still have a push that
+   hasn't been confirmed by the server, so syncWithServer can (a) retry them first, and (b) refuse
+   to let a stale server pull clobber a key that's still unconfirmed, instead of silently losing it. */
+const PENDING_SYNC_KEY = "golf:pendingSync";
+
+/* Sends one key's current value to the server right now (awaited, unlike pushToServer) and
+   reports whether it was actually accepted — used by both pushToServer (fire-and-forget case) and
+   flushPendingSync (retry case) so there's one real implementation of "send this key," not two. */
+async function sendKeyToServer(token, key, value) {
+  const res = await fetch(`${API_BASE}/data.php`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ key, value }),
+  });
+  return res.ok;
+}
+
+/* Retries every key sitting in the pending-sync outbox (left there by a previous pushToServer
+   call that failed). Returns the outbox as it stands AFTER retrying — i.e. only the keys that
+   are STILL unconfirmed, which is exactly what syncWithServer needs to know before it's safe to
+   let the server's copy overwrite localStorage. */
+async function flushPendingSync(token) {
+  const pending = loadKey(PENDING_SYNC_KEY, {});
+  const keys = Object.keys(pending);
+  if (!keys.length) return pending;
+  for (const key of keys) {
+    try {
+      const ok = await sendKeyToServer(token, key, pending[key]);
+      if (ok) delete pending[key];
+    } catch {
+      // still offline/unreachable — leave this key pending, try again next sync
+    }
+  }
+  saveKey(PENDING_SYNC_KEY, pending);
+  return pending;
+}
+
 /* Pulls this account's data from the server and writes it into localStorage under the
-   matching golf:* keys (server wins for any key it has a value for), then pushes up
-   anything that's only present locally (server has no row for that key yet — e.g. a
-   brand-new account, or a key that predates this device's last sync). Returns
-   {ok:true} on success, or {ok:false, status} — status 401 means the token itself is
-   bad/expired (caller should log out); any other failure (network down, server
-   unreachable on the course, etc.) is NOT a reason to log someone out, so callers should
-   just carry on with whatever's already in localStorage. */
+   matching golf:* keys, then pushes up anything that's only present locally (server has no row
+   for that key yet — e.g. a brand-new account, or a key that predates this device's last sync).
+   "Server wins" ONLY for a key with no unconfirmed local push outstanding — see the outbox note
+   above for why a key still pending a retry must NOT be overwritten by the (necessarily stale,
+   since this device's own latest change hasn't landed yet) server copy. Returns {ok:true} on
+   success, or {ok:false, status} — status 401 means the token itself is bad/expired (caller
+   should log out); any other failure (network down, server unreachable on the course, etc.) is
+   NOT a reason to log someone out, so callers should just carry on with whatever's already in
+   localStorage. */
 async function syncWithServer(token) {
   try {
+    const stillPending = await flushPendingSync(token);
     const res = await fetch(`${API_BASE}/data.php`, { headers: { Authorization: `Bearer ${token}` } });
     if (!res.ok) return { ok: false, status: res.status };
     const serverData = await res.json();
     const seedItems = [];
     SYNCED_KEYS.forEach((key) => {
+      if (Object.prototype.hasOwnProperty.call(stillPending, key)) {
+        // this device still has a change for this key that the server hasn't accepted yet —
+        // keep the local value as authoritative rather than overwriting it with the server's
+        // (necessarily older) copy. It'll be retried on the next sync.
+        return;
+      }
       const golfKey = `golf:${key}`;
       if (Object.prototype.hasOwnProperty.call(serverData, key)) {
         saveKey(golfKey, serverData[key]);
@@ -152,19 +205,30 @@ async function syncWithServer(token) {
 }
 
 /* Fire-and-forget push of one changed key to the server — called from the setCourses/
-   setPlayers/etc. wrappers in App() right after they save to localStorage as usual.
-   Silently no-ops when logged out (tokenRef.current is null) and silently swallows
-   network errors (a missed background sync isn't worth interrupting someone's round
-   over — the local save already succeeded, and the next successful sync/login will
-   reconcile things). */
+   setPlayers/etc. wrappers in App() right after they save to localStorage as usual. Marks the
+   key as pending in the outbox BEFORE attempting the send (so a crash/kill mid-request still
+   leaves a record of "this needs retrying"), and clears it again once the server actually
+   confirms receipt. Silently no-ops when logged out (tokenRef.current is null); a failed send
+   is NOT swallowed/forgotten any more (21 Dec fix) — it stays in the outbox and gets retried by
+   the next syncWithServer call, which is also what now stops that next sync from overwriting
+   this not-yet-confirmed value with the server's stale one. */
 function pushToServer(tokenRef, key, value) {
   const token = tokenRef.current;
   if (!token) return;
-  fetch(`${API_BASE}/data.php`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ key, value }),
-  }).catch((e) => console.error("background sync failed for", key, e));
+  const pending = loadKey(PENDING_SYNC_KEY, {});
+  pending[key] = value;
+  saveKey(PENDING_SYNC_KEY, pending);
+  sendKeyToServer(token, key, value)
+    .then((ok) => {
+      if (!ok) return;
+      const current = loadKey(PENDING_SYNC_KEY, {});
+      // only clear if nothing newer has queued for this key since we started sending
+      if (JSON.stringify(current[key]) === JSON.stringify(value)) {
+        delete current[key];
+        saveKey(PENDING_SYNC_KEY, current);
+      }
+    })
+    .catch((e) => console.error("background sync failed for", key, e));
 }
 
 /* ---------- golf math ---------- */
@@ -1203,7 +1267,7 @@ function parseOSMHoleElements(data) {
   // here compared against the hole's EXISTING (line-endpoint) green point, since that's a much
   // closer physical match for a green polygon's centroid than the hole's tee point would be).
   const rawGreenElements = elements.filter((el) => (el.tags || {}).golf === "green");
-  const greenPolysByHole = new Map(); // hole number -> polygon vertex array
+  const greenPolysByHole = new Map(); // hole number -> { geom, fromRef }
   for (const el of rawGreenElements) {
     const tags = el.tags || {};
     const geom = el.geometry && el.geometry.length ? el.geometry : (el.lat != null ? [{ lat: el.lat, lon: el.lon }] : []);
@@ -1211,24 +1275,45 @@ function parseOSMHoleElements(data) {
     const centroidLat = geom.reduce((s, p) => s + p.lat, 0) / geom.length;
     const centroidLon = geom.reduce((s, p) => s + p.lon, 0) / geom.length;
     const explicitNumber = tags.ref ? Number(tags.ref) : null;
-    const number = explicitNumber != null && !isNaN(explicitNumber) ? explicitNumber : nearestHoleNumber(centroidLat, centroidLon, holes, "green");
+    const hasRef = explicitNumber != null && !isNaN(explicitNumber);
+    const number = hasRef ? explicitNumber : nearestHoleNumber(centroidLat, centroidLon, holes, "green");
     if (number == null) continue;
+    const candidateGeom = geom.map((p) => ({ lat: p.lat, lon: p.lon }));
     const existing = greenPolysByHole.get(number);
-    if (!existing || geom.length > existing.length) greenPolysByHole.set(number, geom.map((p) => ({ lat: p.lat, lon: p.lon })));
+    // an explicit ref match always outranks a guessed one; otherwise prefer the larger polygon
+    if (!existing || (hasRef && !existing.fromRef) || (hasRef === existing.fromRef && candidateGeom.length > existing.geom.length)) {
+      greenPolysByHole.set(number, { geom: candidateGeom, fromRef: hasRef });
+    }
   }
-  // Upgrade each hole's green reference from "wherever the golf=hole line happens to end" to the
-  // true back edge of the real green polygon (the vertex farthest from the tee — the far side of
-  // the green as seen from where the shot is hit from), and keep the full polygon around so live
-  // in-round distances can recompute their own "back" as the player's position changes (see
-  // greenAimPoint). Holes with no matched polygon (most courses) keep the original line-endpoint
-  // greenLat/greenLon and get greenPolygon: null.
+  /* 21 Dec — a green with no ref tag only gets matched to a hole by proximity (nearestHoleNumber
+     above), which is a guess, not real OSM data — the same risk class as the bunker/hazard
+     misattribution fixed 6 Nov (superseded 7 Nov by "show everything" for those three types, but a
+     green can't use that fix: each hole genuinely has exactly one). Confirmed in the wild:
+     Stellenbosch Golf Club's hole 12 (its own golf=hole way already gives a sensible ~478m
+     tee-to-green, a normal par 5) was instead picking up a green ~930m from its own tee — reported
+     by the user as "a green on De Zalze golf course [a nearby course] a kilometer away." A guessed
+     match is only trusted now if it lands within GREEN_MATCH_SANITY_METERS of the hole's own
+     already-known green point (from the golf=hole way's own authored linestring, always reliable);
+     otherwise it's rejected and the hole keeps its original line-endpoint green rather than being
+     silently relocated by hundreds of metres. An explicit ref match is always trusted — there's no
+     guess involved. */
+  const GREEN_MATCH_SANITY_METERS = 100;
   for (const h of holes) {
-    const poly = greenPolysByHole.get(h.number);
-    if (!poly) { h.greenPolygon = null; continue; }
-    h.greenPolygon = poly;
+    const entry = greenPolysByHole.get(h.number);
+    if (!entry) { h.greenPolygon = null; continue; }
     if (h.teeLat != null) {
-      const back = farthestVertexFrom(h.teeLat, h.teeLon, poly);
-      if (back) { h.greenLat = back.lat; h.greenLon = back.lon; }
+      const back = farthestVertexFrom(h.teeLat, h.teeLon, entry.geom);
+      const trusted = back && (entry.fromRef || haversineMeters(h.greenLat, h.greenLon, back.lat, back.lon) <= GREEN_MATCH_SANITY_METERS);
+      if (trusted) {
+        h.greenPolygon = entry.geom;
+        h.greenLat = back.lat; h.greenLon = back.lon;
+      } else {
+        h.greenPolygon = null;
+      }
+    } else if (entry.fromRef) {
+      h.greenPolygon = entry.geom;
+    } else {
+      h.greenPolygon = null;
     }
   }
 
@@ -7497,6 +7582,10 @@ export default function App() {
     saveKey("golf:rounds", []); setRoundsState([]);
     saveKey("golf:mePlayerId", null); setMePlayerIdState(null);
     saveKey(ACTIVE_ROUND_KEY, null);
+    // 21 Dec — also clear any not-yet-confirmed pushes queued for THIS account; otherwise the
+    // next account logged into on this device would inherit them and they'd get sent (and
+    // retried) under the new account's token.
+    saveKey(PENDING_SYNC_KEY, {});
     setAccountOpen(false);
     setAuthUserState(null);
   }, []);
