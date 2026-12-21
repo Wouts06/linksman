@@ -311,16 +311,29 @@ async function run(inputPath, outputPath) {
     if (!holes.length) continue;
 
     // green polygons
-    const greenByHole = new Map(); // num -> { geometry, fromRef }
+    const holesByNumber = new Map(holes.map((ho) => [ho.number, ho]));
+    const greenByHole = new Map(); // num -> { geometry, fromRef, distanceToKnown }
     for (const el of greenEls) {
       const c = centroid(el.geometry);
       const hasRef = el.tags?.ref != null && el.tags.ref !== "";
       const num = hasRef ? Number(el.tags.ref) : nearestHoleNumber(c.lat, c.lon, holes, "green");
       if (num == null || Number.isNaN(num)) continue;
+      // 21 Dec, second pass -- confirmed in the wild via a purpose-built debug scan of the real
+      // extract: Stellenbosch hole 12's actual green (way/1186888453, ~1m from the hole's own known
+      // point) was STILL losing the tie-break to the wrong ~930m-away De Zalze green, because the
+      // old rule ("prefer whichever candidate has more vertices") has nothing to do with which one
+      // is actually correct -- it was really just "prefer whichever happens to be more
+      // finely-surveyed," and a wrong green can easily be more finely mapped than a right one. Now
+      // prefers whichever non-ref candidate is actually CLOSER to the hole's own already-known green
+      // point instead -- the same trusted reference point the sanity check below already uses.
+      const targetHole = holesByNumber.get(num);
+      const near = targetHole?.greenLat != null ? nearestVertexFrom(targetHole.greenLat, targetHole.greenLon, el.geometry) : null;
+      const distanceToKnown = near ? haversineMeters(targetHole.greenLat, targetHole.greenLon, near.lat, near.lon) : Infinity;
       const existing = greenByHole.get(num);
-      // an explicit ref match always outranks a guessed one; otherwise prefer the larger polygon
-      if (!existing || (hasRef && !existing.fromRef) || (hasRef === existing.fromRef && el.geometry.length > existing.geometry.length)) {
-        greenByHole.set(num, { geometry: el.geometry, fromRef: hasRef });
+      // an explicit ref match always outranks a guessed one; otherwise prefer whichever candidate
+      // is closer to the hole's own known point
+      if (!existing || (hasRef && !existing.fromRef) || (hasRef === existing.fromRef && distanceToKnown < existing.distanceToKnown)) {
+        greenByHole.set(num, { geometry: el.geometry, fromRef: hasRef, distanceToKnown });
       }
     }
     // 21 Dec -- mirrors the identical fix in src/App.jsx's parseOSMHoleElements exactly (see that

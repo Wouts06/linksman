@@ -1310,7 +1310,8 @@ function parseOSMHoleElements(data) {
   // here compared against the hole's EXISTING (line-endpoint) green point, since that's a much
   // closer physical match for a green polygon's centroid than the hole's tee point would be).
   const rawGreenElements = elements.filter((el) => (el.tags || {}).golf === "green");
-  const greenPolysByHole = new Map(); // hole number -> { geom, fromRef }
+  const holesByNumberForGreens = new Map(holes.map((ho) => [ho.number, ho]));
+  const greenPolysByHole = new Map(); // hole number -> { geom, fromRef, distanceToKnown }
   for (const el of rawGreenElements) {
     const tags = el.tags || {};
     const geom = el.geometry && el.geometry.length ? el.geometry : (el.lat != null ? [{ lat: el.lat, lon: el.lon }] : []);
@@ -1322,10 +1323,21 @@ function parseOSMHoleElements(data) {
     const number = hasRef ? explicitNumber : nearestHoleNumber(centroidLat, centroidLon, holes, "green");
     if (number == null) continue;
     const candidateGeom = geom.map((p) => ({ lat: p.lat, lon: p.lon }));
+    // 21 Dec, second pass -- confirmed in the wild via a debug scan of the real import data:
+    // Stellenbosch hole 12's actual green (~1m from the hole's own known point) was STILL losing
+    // this tie-break to a wrong ~930m-away De Zalze green, because "prefer more vertices" has
+    // nothing to do with which candidate is actually correct — a wrong green can easily be more
+    // finely surveyed than a right one. Now prefers whichever non-ref candidate is actually CLOSER
+    // to the hole's own already-known green point instead (the same trusted reference point the
+    // sanity check below already uses).
+    const targetHole = holesByNumberForGreens.get(number);
+    const near = targetHole?.greenLat != null ? nearestVertexFrom(targetHole.greenLat, targetHole.greenLon, candidateGeom) : null;
+    const distanceToKnown = near ? haversineMeters(targetHole.greenLat, targetHole.greenLon, near.lat, near.lon) : Infinity;
     const existing = greenPolysByHole.get(number);
-    // an explicit ref match always outranks a guessed one; otherwise prefer the larger polygon
-    if (!existing || (hasRef && !existing.fromRef) || (hasRef === existing.fromRef && candidateGeom.length > existing.geom.length)) {
-      greenPolysByHole.set(number, { geom: candidateGeom, fromRef: hasRef });
+    // an explicit ref match always outranks a guessed one; otherwise prefer whichever candidate is
+    // closer to the hole's own known point
+    if (!existing || (hasRef && !existing.fromRef) || (hasRef === existing.fromRef && distanceToKnown < existing.distanceToKnown)) {
+      greenPolysByHole.set(number, { geom: candidateGeom, fromRef: hasRef, distanceToKnown });
     }
   }
   /* 21 Dec — a green with no ref tag only gets matched to a hole by proximity (nearestHoleNumber
