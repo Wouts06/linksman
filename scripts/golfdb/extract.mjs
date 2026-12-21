@@ -311,21 +311,41 @@ async function run(inputPath, outputPath) {
     if (!holes.length) continue;
 
     // green polygons
-    const greenByHole = new Map();
+    const greenByHole = new Map(); // num -> { geometry, fromRef }
     for (const el of greenEls) {
       const c = centroid(el.geometry);
-      const num = el.tags?.ref ? Number(el.tags.ref) : nearestHoleNumber(c.lat, c.lon, holes, "green");
-      if (num == null) continue;
+      const hasRef = el.tags?.ref != null && el.tags.ref !== "";
+      const num = hasRef ? Number(el.tags.ref) : nearestHoleNumber(c.lat, c.lon, holes, "green");
+      if (num == null || Number.isNaN(num)) continue;
       const existing = greenByHole.get(num);
-      if (!existing || el.geometry.length > existing.length) greenByHole.set(num, el.geometry);
+      // an explicit ref match always outranks a guessed one; otherwise prefer the larger polygon
+      if (!existing || (hasRef && !existing.fromRef) || (hasRef === existing.fromRef && el.geometry.length > existing.geometry.length)) {
+        greenByHole.set(num, { geometry: el.geometry, fromRef: hasRef });
+      }
     }
+    // 21 Dec -- mirrors the identical fix in src/App.jsx's parseOSMHoleElements exactly (see that
+    // file's longer comment): a green with no ref tag is matched to a hole purely by proximity
+    // (nearestHoleNumber above), which is a guess -- confirmed in the wild on this very pipeline's
+    // output: Stellenbosch Golf Club's hole 12 (its own golf=hole way already gives a sensible
+    // ~478m tee-to-green, a normal par 5) was instead picking up a green ~930m from its own tee,
+    // reported by the user as "a green on De Zalze golf course [a nearby course] a kilometer away."
+    // A guessed match is only trusted if it lands within GREEN_MATCH_SANITY_METERS of the hole's
+    // own already-known green point (from the golf=hole way's own authored linestring); otherwise
+    // it's rejected and the hole keeps its original line-endpoint green instead of being silently
+    // relocated by hundreds of metres. An explicit ref match is always trusted.
+    const GREEN_MATCH_SANITY_METERS = 100;
     for (const h of holes) {
-      const poly = greenByHole.get(h.number);
-      if (!poly) continue;
-      h.greenPolygon = poly;
+      const entry = greenByHole.get(h.number);
+      if (!entry) continue;
       if (h.teeLat != null) {
-        const back = farthestVertexFrom(h.teeLat, h.teeLon, poly);
-        if (back) { h.greenLat = back.lat; h.greenLon = back.lon; }
+        const back = farthestVertexFrom(h.teeLat, h.teeLon, entry.geometry);
+        const trusted = back && (entry.fromRef || haversineMeters(h.greenLat, h.greenLon, back.lat, back.lon) <= GREEN_MATCH_SANITY_METERS);
+        if (trusted) {
+          h.greenPolygon = entry.geometry;
+          h.greenLat = back.lat; h.greenLon = back.lon;
+        }
+      } else if (entry.fromRef) {
+        h.greenPolygon = entry.geometry;
       }
     }
 
